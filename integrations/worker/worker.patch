@@ -1,0 +1,260 @@
+--- a/workers/video/src/ssulvideo_worker/radio_worker.py
++++ b/workers/video/src/ssulvideo_worker/radio_worker.py
+@@ -12,6 +12,7 @@
+ import wave
+ from uuid import uuid4
+ 
++from . import dr_client
+ from .bundle import identifier
+ from .radio_compose import command, compose
+ from .radio_direction import direct_episode
+@@ -33,10 +34,15 @@
+     image_slot = os.environ.get("RADIO_COMFY_GPU") or primary_slot or slot["id"]
+     if slot["id"] == llm_slot and os.environ.get("RADIO_LLM_URL") and os.environ.get("RADIO_LLM_MODEL"):
+         kinds.append("direction")
+-    if slot["id"] == image_slot and os.environ.get("RADIO_COMFY_URL") and os.environ.get("RADIO_COMFY_CHECKPOINT") and Path(os.environ.get("RADIO_KOREAN_FONT","")).is_file():
++    has_image = (dr_client.ready("image") if dr_client.enabled("image") else
++                 os.environ.get("RADIO_COMFY_URL") and os.environ.get("RADIO_COMFY_CHECKPOINT"))
++    if slot["id"] == image_slot and has_image and Path(os.environ.get("RADIO_KOREAN_FONT","")).is_file():
+         if importlib.util.find_spec("PIL"):
+             kinds.append("title")
+-    if slot["id"].startswith("GPU-") and importlib.util.find_spec("qwen_tts"):
++    if dr_client.enabled("speech"):
++        if slot["id"] != "fixture" and slot["id"] == (primary_slot or slot["id"]) and dr_client.ready("speech"):
++            kinds.append("speech")
++    elif slot["id"].startswith("GPU-") and importlib.util.find_spec("qwen_tts"):
+         try:
+             snapshot()
+             memory = subprocess.check_output(["nvidia-smi","--id="+slot["id"],"--query-gpu=memory.free",
+@@ -54,7 +60,10 @@
+     kinds = capabilities(slot, primary_slot, ffmpeg)
+     revision = "fixture-pcm-v1" if slot["id"] == "fixture" else MODEL_REVISION
+     try:
+-        return api.post("/radio/claim", {"slotId":slot["id"], "kinds":kinds, "modelRevision":revision}) if kinds else None
++        request = {"slotId": slot["id"], "kinds": kinds, "modelRevision": revision}
++        if "speech" in kinds and slot["id"] != "fixture" and dr_client.enabled("speech"):
++            request["speechProvider"] = "dumbrunner"
++        return api.post("/radio/claim", request) if kinds else None
+     except RequestFailed as error:
+         if error.status == 404:
+             return None
+@@ -113,6 +122,9 @@
+             with wave.open(str(path),"wb") as wav:
+                 wav.setparams((1,2,24000,0,"NONE","not compressed"))
+                 wav.writeframes(b"\0\0" * 12000)
++        elif (path.with_suffix(".wav.dr.json").exists() or
++              (dr_client.enabled("speech") and not (folder / "speech.json").exists())):
++            dr_client.speak(source, path, should_stop)
+         else:
+             manifest = folder / "speech.json"
+             manifest.write_text(json.dumps(source,ensure_ascii=False),encoding="utf-8")
+@@ -171,7 +183,8 @@
+         if record.exists():
+             result = json.loads(record.read_text(encoding="utf-8"))
+         else:
+-            paths, analysis = produce(api,prefix,ref,lease["job"],lease["slotId"],folder,ffmpeg,stopping)
++            check = dr_client.WorkerStop(stopping, shutdown)
++            paths, analysis = produce(api,prefix,ref,lease["job"],lease["slotId"],folder,ffmpeg,check)
+             result = {"files":[file_info(k,p) for k,p in paths.items()], "paths":{k:p.name for k,p in paths.items()}}
+             if analysis:
+                 result["analysis"] = analysis
+--- a/workers/video/src/ssulvideo_worker/radio_artwork.py
++++ b/workers/video/src/ssulvideo_worker/radio_artwork.py
+@@ -7,6 +7,7 @@
+ from urllib.parse import urlencode
+ from uuid import UUID, uuid4
+ 
++from . import dr_client
+ from .radio_direction import local_origin, local_request
+ 
+ 
+@@ -78,8 +79,12 @@
+     with Image.open(cover_file) as original:
+         cover = ImageOps.exif_transpose(original).convert("RGB")
+     swatch = cover.resize((1, 1)).getpixel((0, 0))
+-    raw = background(source, "#%02x%02x%02x" % swatch, os.environ["RADIO_COMFY_CHECKPOINT"],
+-                     local_origin(os.environ["RADIO_COMFY_URL"]), folder / "background.id", should_stop)
++    previous = folder / "background.id"
++    if (folder / "background.png.dr.json").exists() or (dr_client.enabled("image") and not previous.exists()):
++        raw = dr_client.background(source, "#%02x%02x%02x" % swatch, folder, should_stop)
++    else:
++        raw = background(source, "#%02x%02x%02x" % swatch, os.environ["RADIO_COMFY_CHECKPOINT"],
++                         local_origin(os.environ["RADIO_COMFY_URL"]), previous, should_stop)
+     with Image.open(BytesIO(raw)) as image:
+         canvas = ImageOps.fit(image.convert("RGB"), (1920,1080))
+     overlay = Image.new("RGBA", canvas.size, (0,0,0,0))
+--- a/workers/video/src/ssulvideo_worker/runner.py
++++ b/workers/video/src/ssulvideo_worker/runner.py
+@@ -1,19 +1,22 @@
+ from errno import ENOSPC
+ from concurrent.futures import ThreadPoolExecutor, as_completed
++import importlib.util
+ import json
+ import os
+ from pathlib import Path
+ import random
+-from shutil import disk_usage
++from shutil import disk_usage, which
+ from threading import Event, Thread
+ from time import monotonic, sleep
+ 
+ from .bundle import identifier, integer, sha256
+ from .encoder import video_encoder
+-from .skyreels import EngineError, SkyReelsEngine, detect_slots, inference_settings
++from . import dr_client, dr_video
++from .skyreels import GPU_UUID, PROFILE as SKY_PROFILE, EngineError, SkyReelsEngine, detect_slots, inference_settings
+ from .state import Journal, read_credentials, write_credentials
+ from .transport import RequestFailed, WorkerApi
+ 
++DR_SLOT = "dumbrunner"
+ FIXTURE_PROFILE = {"id": "fixture-i2v", "version": 1}
+ FIXTURE_SLOT = {"id": "fixture", "label": "CPU fixture", "available": True, "profiles": [FIXTURE_PROFILE]}
+ RESOLUTION = {"9:16": (360, 640), "16:9": (640, 360), "1:1": (480, 480)}
+@@ -192,7 +195,9 @@
+             return
+         job = lease["job"]
+         try:
+-            if engine:
++            if isinstance(engine, dr_video.DumbRunnerVideoEngine):
++                dr_video.inference_settings(job)
++            elif engine:
+                 inference_settings(job)
+             else:
+                 fixture_input(job)
+@@ -221,7 +226,9 @@
+                         stopped()
+                         return
+                     if engine:
+-                        output = engine.render(job, output_dir, image, keeper.should_stop,
++                        check = (dr_client.WorkerStop(keeper.should_stop, shutdown)
++                                 if isinstance(engine, dr_video.DumbRunnerVideoEngine) else keeper.should_stop)
++                        output = engine.render(job, output_dir, image, check,
+                                                lambda progress: keeper.event("rendering", progress))
+                     else:
+                         output = render_fixture(job, output_dir, ffmpeg, image, keeper.should_stop)
+@@ -275,7 +282,8 @@
+             try:
+                 current = journal.current(slot["id"])
+                 if current:
+-                    radio_job = json.loads(current["lease"])["job"].get("service") == "radio"
++                    job = json.loads(current["lease"])["job"]
++                    radio_job = job.get("service") == "radio"
+                     radio_first = not radio_job
+                     if radio_job:
+                         if engine:
+@@ -283,20 +291,31 @@
+                         radio_worker.run_attempt(api, journal, current, root, ffmpeg, shutdown,
+                                                  lambda: api.post("/heartbeat", {"slots":report_slots(root,slots), "leases":[]}))
+                     else:
++                        # Changing provider must not turn a resumable video into
++                        # a failed fixture, or upload its output under another profile.
++                        active = (dr_video.PROFILE if isinstance(engine, dr_video.DumbRunnerVideoEngine)
++                                  else SKY_PROFILE if engine else FIXTURE_PROFILE if slot["id"] == "fixture" else None)
++                        if not current["terminal_payload"] and job.get("profile") != active:
++                            raise ValueError("Resume the pending video with its original provider before switching")
+                         process_attempt(api, journal, current, root, ffmpeg, slots, engine, shutdown)
+                     if once:
+                         return 0
+                 else:
++                    if isinstance(engine, dr_video.DumbRunnerVideoEngine):
++                        # Re-probe on idle heartbeats so warming up or restarting
++                        # the runner changes future claims, never active leases.
++                        ready = which(ffmpeg) and importlib.util.find_spec("PIL") and dr_client.ready("video")
++                        slot["profiles"] = [dr_video.PROFILE] if ready else []
+                     status = api.post("/heartbeat", {"slots": report_slots(root, slots), "leases": []})
+                     paused = status["paused"] or (root / "paused").is_file()
+                     lease = None
+-                    if not paused and not radio_first:
++                    if not paused and slot["profiles"] and not radio_first:
+                         lease = api.post("/claim", {"slotId": slot["id"], "waitSeconds": 0})
+                     if not paused and not lease:
+                         if engine and os.environ.get("RADIO_WORKER_ENABLED") == "1":
+                             engine.close()
+                         lease = radio_worker.claim(api, slot, slots[0]["id"], ffmpeg)
+-                    if not paused and not lease:
++                    if not paused and not lease and slot["profiles"]:
+                         lease = api.post(
+                             "/claim", {"slotId": slot["id"], "waitSeconds": 0 if once else 20}, timeout=30
+                         )
+@@ -307,6 +326,9 @@
+                     else:
+                         shutdown.wait(5 if paused else 2)
+                 delay = 1
++            except dr_client.UnconfirmedSubmission:
++                # Keep the lease and submission journal for operator recovery.
++                raise
+             except RequestFailed as error:
+                 if once or error.status in (400, 401, 403, 404):
+                     raise
+@@ -323,6 +345,17 @@
+     if not identifier(device["id"]):
+         raise ValueError("Invalid device identity")
+     shutdown = Event()
++    radio_only = os.getenv("DR_RADIO_ONLY") == "1"
++    native = dr_client.enabled("video") and not radio_only
++    if radio_only and os.getenv("RADIO_WORKER_ENABLED") != "1":
++        raise ValueError("DR_RADIO_ONLY requires RADIO_WORKER_ENABLED=1")
++    if native or radio_only or (not gpu_ids and (dr_client.enabled("speech") or dr_client.enabled("image"))):
++        if len(gpu_ids) > 1 or (gpu_ids and not GPU_UUID.fullmatch(gpu_ids[0])):
++            raise ValueError("Use at most one physical GPU UUID for the single local queue")
++        slot = {"id": gpu_ids[0] if gpu_ids else DR_SLOT, "label": "DumbRunner",
++                "available": True, "profiles": []}
++        engine = dr_video.DumbRunnerVideoEngine(slot["id"], ffmpeg) if native else None
++        return run_slot(root, device, [slot], slot, ffmpeg, once, engine, shutdown)
+     if not gpu_ids:
+         return run_slot(root, device, [FIXTURE_SLOT], FIXTURE_SLOT, ffmpeg, once, None, shutdown)
+     slots = detect_slots(gpu_ids)
+--- a/workers/video/src/ssulvideo_worker/cli.py
++++ b/workers/video/src/ssulvideo_worker/cli.py
+@@ -82,6 +82,8 @@
+ 
+ 
+ def doctor(cache_dir):
++    from ssulvideo_worker import dr_client
++    from ssulvideo_worker.runner import DR_SLOT
+     from ssulvideo_worker.skyreels import REPO, REVISION, snapshot, snapshot_status
+     from ssulvideo_worker.radio_worker import capabilities as radio_capabilities
+     from ssulvideo_worker.radio_speech import MODEL_ID, MODEL_REVISION
+@@ -103,12 +105,15 @@
+     filters, filter_error = command_output("ffmpeg", "-hide_banner", "-filters")
+     model_path = snapshot(cache_dir)
+     radio_slots = []
++    local = os.getenv("DR_RADIO_ONLY") == "1" or any(dr_client.enabled(k) for k in ("speech", "image", "video"))
+     if os.environ.get("RADIO_WORKER_ENABLED") == "1":
++        if local:
++            radio_slots.append(DR_SLOT)
+         capabilities, _ = command_output("nvidia-smi", "--query-gpu=uuid,compute_cap", "--format=csv,noheader,nounits")
+         for row in csv.reader((capabilities or "").splitlines(), skipinitialspace=True):
+             if len(row) == 2:
+                 try:
+-                    if float(row[1]) >= 8:
++                    if local or float(row[1]) >= 8:
+                         radio_slots.append(row[0])
+                 except ValueError:
+                     continue
+@@ -125,7 +130,7 @@
+         "cacheDisk": {"path": str(cache_dir), "totalBytes": disk.total, "freeBytes": disk.free},
+         "gpus": gpus,
+         "radio": {"enabled": os.environ.get("RADIO_WORKER_ENABLED") == "1", "model": MODEL_ID, "revision": MODEL_REVISION,
+-                  "slots": {gpu:radio_capabilities({"id":gpu},radio_slots[0]) for gpu in radio_slots}},
++                  "slots": {gpu:radio_capabilities({"id":gpu}, gpu if local else radio_slots[0]) for gpu in radio_slots}},
+         "gpuError": gpu_error,
+         "mediaTools": media_tools,
+         "subtitles": {"koreanFontFamilies": sorted(set((fonts or "").splitlines())), "fontError": font_error,
+@@ -239,10 +244,14 @@
+                 print(path)
+                 return 0 if passed else 2
+             if args.command == "profiles":
+-                print(json.dumps([runner.FIXTURE_PROFILE, {
++                profiles = [runner.FIXTURE_PROFILE, {
+                     **skyreels.PROFILE, "model": skyreels.REPO, "revision": skyreels.REVISION,
+                     "maxDurationMs": 4000, "dimensions": skyreels.DIMENSIONS, "fps": skyreels.FPS,
+-                }], indent=2))
++                }]
++                if runner.dr_client.enabled("video"):
++                    profiles.append({**profiles[1], **runner.dr_video.PROFILE, "precision": "fp32",
++                                     "ready": runner.dr_client.ready("video")})
++                print(json.dumps(profiles, indent=2))
+                 return 0
+             if args.command == "prepare":
+                 cache = args.cache_dir.expanduser().resolve()

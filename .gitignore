@@ -1,0 +1,9 @@
+/build*/
+/.tools/
+/models/
+/out/
+/.vs/
+*.gguf
+*.user
+*.pyc
+__pycache__/

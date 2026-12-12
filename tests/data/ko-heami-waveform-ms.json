@@ -1,0 +1,22 @@
+{
+  "ko-01.wav": {"sha256": "b957aaf573a7090eda306bcbb0db6597788d733d3fa500e8f38b3025f007bbd0", "start_ms": 100, "end_ms": 4000},
+  "ko-02.wav": {"sha256": "bff3a4b29bfb9b98964375cfc4ea16b910a7f480e305e1ee5d4c9dcbf0b58676", "start_ms": 100, "end_ms": 2225},
+  "ko-03.wav": {"sha256": "eb0779560a1d22d80148ad6163f051099049f5201754e5558ea8e06f8f4c580d", "start_ms": 100, "end_ms": 1825},
+  "ko-04.wav": {"sha256": "a0306d2504e8ff977912a0487e280e5015fb6faf9363c0beff2598cd66863f69", "start_ms": 125, "end_ms": 1750},
+  "ko-05.wav": {"sha256": "b07e176737106b9d917eb53aad6faa9d9772e3c6b337264195d593f2296413d0", "start_ms": 100, "end_ms": 2200},
+  "ko-06.wav": {"sha256": "f6dfd590d83b09d3aba7aced3677da93a20e6e10c8ee13b58a8bc74c2b1a47a1", "start_ms": 100, "end_ms": 2700},
+  "ko-07.wav": {"sha256": "552c655f965b0fb00f41afb518f14ffa5334ad14fa40f03820e4869fc869e9bf", "start_ms": 125, "end_ms": 2150},
+  "ko-08.wav": {"sha256": "dfd5da0cb6495940bb9f5035c4dac36ea7583552e75206a1a9cfefee223b3b0e", "start_ms": 100, "end_ms": 2375},
+  "ko-09.wav": {"sha256": "4e17b7e6991da9c7394110d2c601096e4b840d418896780d41e734a0e1990d86", "start_ms": 125, "end_ms": 2225},
+  "ko-10.wav": {"sha256": "aed76e75c6531653d5175e4c27716e5b3a861331f5b983a484e9a55e98ce098c", "start_ms": 100, "end_ms": 3050},
+  "ko-11.wav": {"sha256": "c2918f113a496a19ff4126eb0a19e66c7e21d5259a8e1d7e0fd73aef698f6184", "start_ms": 125, "end_ms": 2625},
+  "ko-12.wav": {"sha256": "331c47c1a773bb055a10b4cfbe7069e8ef877ab2372cff212814fda85de5458f", "start_ms": 150, "end_ms": 2250},
+  "ko-13.wav": {"sha256": "5265874e51d9eb2c4ef51e95a0a24209b58c94ec0c8bb68c28ca255b30655542", "start_ms": 100, "end_ms": 2125},
+  "ko-14.wav": {"sha256": "2e81945b88ac882c6cd254dffef11a97494b72c9fd5aec65a278429613dc42b5", "start_ms": 100, "end_ms": 1800},
+  "ko-15.wav": {"sha256": "af6c0c0d0b933b794392adc2f25d41bad0715a8d5fe94a25b85f8f9019adf4de", "start_ms": 100, "end_ms": 2800},
+  "ko-16.wav": {"sha256": "13be65e2f47bf73457a9f1242c0fbbaa7e0fde7c1095f06615e3d9188d8a77b4", "start_ms": 100, "end_ms": 2275},
+  "ko-17.wav": {"sha256": "f3ef6fbc6861b904d0e06260b8c18e91b3a41aadf9729c68551c102d9d5ac5e8", "start_ms": 125, "end_ms": 2500},
+  "ko-18.wav": {"sha256": "eaef6587a1a13d906bf89f98abc202dbfc23948e38170d502c46eeadd5c13233", "start_ms": 100, "end_ms": 2300},
+  "ko-19.wav": {"sha256": "05fe2d8ff5dc9588978a46ced5ca022513c369bffa9bb5cf0db7380b4107f8ea", "start_ms": 100, "end_ms": 850},
+  "ko-20.wav": {"sha256": "7d0e2f5b80638f0e28903bca4e2d950d39024cee3662582e7df122eccefb9407", "start_ms": 100, "end_ms": 2275}
+}

@@ -1,0 +1,118 @@
+# DumbRunner
+
+Windows x64용 C++20 로컬 추론 러너입니다. 기본 빌드는 GGUF 텍스트 생성과 컴파일러 실험을 지원합니다. 멀티모달 빌드는 Whisper 음성 인식, Qwen3.5 이미지·영상 분석, 로컬 HTTP 서버를 추가합니다. CPU에서는 스칼라 C++ 또는 AVX2를, GTX 1070에서는 CUDA를 사용합니다.
+
+## 음성·이미지·영상 생성
+
+`-Generation`은 기존 멀티모달 기능에 한국어 TTS, Stable Diffusion 1.5, SkyReels V2 I2V의 C++ 추론 경로를 추가합니다. 가중치는 필요한 기능만 설치합니다. [실행·검증 기록](docs/multimodal-generation-validation.md)에서 실제 장치별 검증 상태와 Worker 전환 조건을 먼저 확인하세요.
+
+```powershell
+.\scripts\setup-multimodal.ps1
+.\scripts\setup-generation.ps1 -Model tts-ko
+.\scripts\build.ps1 -Generation -BuildDir build/generation-cpu
+$dr = '.\build\generation-cpu\DumbRunner.exe'
+& $dr speak --model tts-ko --voice Sohee --input '비가 그쳤어요. 이제 출발합니다.' --instructions '차분하게 읽어 주세요.' --output line.wav
+& $dr serve --config configs/generation.json
+```
+
+## 음성·영상으로 시작하기
+
+아래 명령은 저장소 루트에서 실행합니다. 샘플 설치 스크립트가 [소형 GGUF 3개](docs/multimodal-input-plan.md#roadmap)를 `models/`에 준비하고 [설정 파일](configs/multimodal.json)의 해시로 검사합니다. 모델 경로는 설정 파일이 있는 폴더를 기준으로 해석합니다. 썰라디오 전용 별칭은 별도의 Qwen3.5-9B를 사용합니다.
+
+```powershell
+# 최초 한 번. 로컬 FFmpeg SDK와 HTTP·JSON 헤더 준비
+.\scripts\setup-multimodal.ps1
+.\scripts\setup-sample-models.ps1
+# CPU 전용. CUDA를 쓸 때는 아래 빌드 절차에 따라 먼저 setup-cuda.ps1 실행
+.\scripts\build.ps1 -Multimodal -BuildDir build/media-cpu
+.\scripts\build.ps1 -Multimodal -Cuda -BuildDir build/media-cuda
+$dr = '.\build\media-cuda\DumbRunner.exe'
+& $dr transcribe --input .\meeting.wav --language ko --response-format verbose_json
+& $dr analyze --input .\meeting.wav --prompt '회의 시간은 언제인가요?'
+& $dr analyze --input .\question.wav --task voice_chat
+& $dr analyze --input .\photo.png --prompt '무엇이 보이나요?'
+& $dr analyze --input .\scene.mp4 --prompt '“지금입니다”라고 말할 때 화면에는 무엇이 있었어?' --json .\result.json
+& $dr serve --host 127.0.0.1 --port 1234
+```
+
+질문을 생략하면 요약을 요청합니다. 원본을 인용하는 구간과 프레임은 밀리초 단위이며 전사 API의 `segments`는 초 단위입니다. 음성 자체를 질문으로 쓸 때만 `voice_chat`을 선택합니다. 새 결과 파일을 지정하세요. 출력에는 전사와 화면 설명이 포함되므로 공유할 때 주의합니다.
+
+HTTP만 추가하려면 `scripts/setup-multimodal.ps1 -HeadersOnly`와 `scripts/build.ps1 -Server`를 사용합니다. 미디어 라이브러리 없이 인코더·Safetensors 검사만 추가하려면 `-Encoders`로 빌드합니다. 자세한 입력 제한, API 사용법과 검증 상태는 [멀티모달 실행 안내](docs/multimodal-validation.md)에 있습니다.
+
+## 빌드
+
+Visual Studio 2022의 C++ 데스크톱 개발 도구, CMake, Ninja, Windows 10 SDK가 있는 x64 Windows에서 저장소 루트의 PowerShell로 실행합니다. 스크립트는 설치된 MSVC 14.38을 우선 선택합니다. CUDA 빌드에는 Pascal을 지원하는 NVIDIA 드라이버가 필요합니다.
+
+```powershell
+# CPU 전용 빌드와 테스트
+.\scripts\build.ps1
+.\build\ninja-cpu\DumbRunner.exe doctor
+
+# 최초 한 번. 공식 배포 ZIP의 SHA-256 확인 후 .tools\cuda에 12.9 도구 설치
+.\scripts\setup-cuda.ps1
+
+# GTX 1070용 빌드와 테스트
+.\scripts\build.ps1 -Cuda -BuildDir build/release
+$exe = '.\build\release\DumbRunner.exe'
+& $exe doctor
+```
+
+CUDA 커널은 `nvcc -arch=sm_61`로 컴파일하고 런타임을 정적으로 링크합니다. 전역 CUDA 설치와 Visual Studio CUDA 통합은 필요 없습니다. [NVIDIA 지원 안내](https://developer.nvidia.com/blog/?p=102958)에 따라 Pascal용은 12.9를 사용합니다. `.tools`와 `build`, `models`는 Git에서 제외합니다. CPU 전용 빌드에는 CUDA가 필요 없습니다.
+
+## 두 모델로 시작하기
+
+아래 예시는 질문 하나를 처리하고 종료합니다. `--chat`을 빼면 일반 텍스트 이어쓰기를 합니다. `--ctx`는 입력과 생성에 쓸 문맥의 최대 크기입니다. 가중치와 KV는 실행 시작 시 한 번 배치합니다.
+
+```powershell
+$exe = '.\build\release\DumbRunner.exe'
+$q = '.\models\Qwen3.5-9B-Q4_K_M.gguf'
+$m = '.\models\Ministral-3-14B-Instruct-2512-Q5_K_M.gguf'
+
+& $exe inspect $q
+& $exe plan $q --backend cuda --ctx 8192
+& $exe run $q --backend cuda --ctx 8192 --chat --prompt '대한민국의 수도는 어디인가요?' --max-new 32
+
+& $exe inspect $m
+& $exe plan $m --backend hybrid --ctx 8192
+& $exe run $m --backend hybrid --gpu-layers auto --threads 4 --ctx 8192 --chunk 8 --chat --prompt '대한민국의 수도는 어디인가요?' --max-new 32
+```
+
+- `--backend cuda`는 전 층의 GPU 상주를 요청합니다. 가용 메모리가 부족하면 실패합니다. `--backend hybrid --gpu-layers auto`는 CUDA 초기화 후 남은 공간에서 기본 512 MiB를 남기고 뒤쪽 층부터 GPU에 배치합니다. 실제 배치 수는 다른 앱과 문맥 길이에 따라 달라집니다. `--gpu-layers 12`처럼 직접 지정할 수도 있습니다.
+- CPU 앞층과 GPU 뒷층은 같은 토큰을 순서대로 계산합니다. 긴 프롬프트에서만 두 청크를 번갈아 사용해 CPU와 GPU 작업을 겹칩니다. 각 장치에서 청크 안의 토큰을 순서대로 계산하므로 긴 프롬프트 처리 속도에는 한계가 있습니다.
+- `--ids 1,42,123 --dump-logits --max-new 1`로 토크나이저를 건너뛰고 가장 높은 점수 5개를 봅니다. `--logits-file`은 생성 단계별 전체 점수를 little-endian FP32로 이어 씁니다. `--json`은 실행 통계를 저장합니다. 출력 경로에는 새 파일명을 지정합니다.
+- `--kv f32`는 기본 FP16보다 KV 용량을 두 배 사용합니다. 순환 상태는 항상 FP32입니다. `--activation i8x32`는 입력을 32개 단위로 양자화하므로 기본 FP32 입력과 결과가 달라질 수 있습니다. `--thinking`은 Qwen3.5 대화에서 생각 구간을 열어 둡니다.
+- 긴 모델의 첫 실행은 디스크 읽기와 GPU 전송에 시간이 걸립니다. `prepare_ms`와 첫 토큰 시간은 분리됩니다. `--verbose`로 프롬프트 ID를 확인할 수 있습니다.
+
+## 컴파일러와 성능 측정
+
+```powershell
+& $exe bench kernel $q --op blk.0.ffn_gate.weight --activation i8x32 --compare scalar,avx2,generated,interpreter --strict-backend
+& $exe bench npu --config configs/npu.ini
+& $exe bench ffn $q --layer 0 --repeats 5
+& $exe bench model $q --backend cuda --ctx 8192 --prefill 128 --decode 64 --warmup 2 --repeats 5
+& $exe run $q --backend generated --activation i8x32 --threads 4 --prompt 'Seoul is' --max-new 8
+& $exe run $m --backend generated --gpu-layers auto --activation i8x32 --chat --prompt '서울은 어디에 있나요?' --max-new 16
+```
+
+[연산과 루프 IR](src/compiler/ir.h) → [코드 생성기](src/compiler/codegen.cpp) → `build/ninja-cuda/generated.cpp` → MSVC 순으로 빌드합니다. `--tile 1|2|4`로 행 묶음을 바꿉니다. 코드 생성 대상은 Q8_0·Q4_0·Q4_K·Q5_K·Q6_K와 I8x32 입력입니다. `--strict-backend`는 지원되지 않는 연산에서 실패합니다. `generated_gemv`와 `fallbacks`로 실제 생성 코드 사용 횟수를 확인합니다.
+
+CPU 백엔드에 `--gpu-layers`를 함께 주면 앞쪽 층에서 선택한 CPU 커널을 쓰고 뒤쪽 층을 CUDA로 실행합니다. 같은 GPU 층 수와 활성화 형식에서 `--backend avx2`와 `--backend generated`를 비교할 수 있습니다.
+
+가상 NPU는 타일별 데이터 이동, 정수 내적, 블록별 스케일과 SRAM 사용량을 검증합니다. 물리 NPU에서 측정한 속도는 제공하지 않습니다. `bench ffn`은 한 층의 FFN 채널을 나눠 CPU와 GPU에서 동시에 계산하고 합산 오차와 시간을 비교합니다. 일반 생성에서는 연속 층 분할을 사용합니다.
+
+## 재현과 범위
+
+```powershell
+ctest --test-dir build/release --output-on-failure
+# 선택 검증. Python 3.11 이상, 두 모델 필요. 결과는 build/verify-*/ 에 보관
+python tests/verify_models.py --exe build/release/DumbRunner.exe
+# 선택 검증. NumPy와 Qwen2.5-0.5B-Instruct Q8_0 사용
+python tests/verify_qwen2.py --runner build/release/DumbRunner.exe --model build/reference/qwen2.5-0.5b-instruct-q8_0.gguf --backend cuda
+# 같은 참조 모델로 스레드 수, 수치 오차와 청크 분할을 비교
+python tests/evaluate.py --quality --prefill 12 --decode 4
+python tests/evaluate.py --hybrid --prefill 32 --decode 8
+```
+
+[토크나이저 비교](tests/verify_tokenizers.py)는 별도 공식 tokenizer.json 3개와 Python tokenizers 0.23.3을 사용합니다. Python은 추가 검증에만 필요합니다. [설계서](docs/llm-runner-design.md)는 최초 계획이며 위 명령이 현재 구현의 기준입니다. 두 모델의 실제 배치, 응답과 시간은 [실행 검증 기록](docs/validation.md)에 있습니다.
+
+기본 `run` 명령은 배치 1, 텍스트, 한 번의 대화 또는 이어쓰기, greedy 선택을 지원합니다. 임의의 Jinja 템플릿, 도구 호출, 모델 학습은 지원하지 않습니다. 모델별 채팅 형식은 [토크나이저 구현](src/gguf/tokenizer.cpp)에서 처리합니다. 기본 시스템 문구가 필요한 경우 `--system`으로 명시합니다.

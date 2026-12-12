@@ -1,0 +1,2 @@
+configs/manifests/*.json text eol=lf
+integrations/worker/*.patch text eol=lf

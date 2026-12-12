@@ -1,0 +1,66 @@
+{
+  "text": {
+    "id": "qwen35-small",
+    "path": "../models/Qwen3.5-0.8B-Q4_K_M.gguf",
+    "sha256": "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517",
+    "revision": "6ab461498e2023f6e3c1baea90a8f0fe38ab64d0",
+    "backend": "auto",
+    "context": 8192
+  },
+  "radio": {
+    "id": "local-korean-model",
+    "path": "../models/Qwen3.5-9B-Q4_K_M.gguf",
+    "sha256": "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8",
+    "backend": "auto",
+    "context": 8192
+  },
+  "speech": {
+    "id": "whisper-ko",
+    "path": "../models/whisper-tiny-Q8_0.gguf",
+    "sha256": "325b9c7997cd1eff81ef709d55766565e71be696130cc3a3d444713798706834",
+    "revision": "1bd61cda36bbd22c88fc5a33842498a6e1d30f45",
+    "backend": "cpu"
+  },
+  "vision": {
+    "id": "qwen35-vision",
+    "path": "../models/mmproj-Qwen3.5-0.8B-F16.gguf",
+    "sha256": "56e4c6cfe73b0c82e3e82bc518d7591997e61d81f723fc41a586f4fa69ea2453",
+    "revision": "6ab461498e2023f6e3c1baea90a8f0fe38ab64d0",
+    "backend": "auto",
+    "max_pixels": 65536
+  },
+  "threads": 4,
+  "reserve_mib": 512,
+  "max_waiting": 4,
+  "result_ttl_seconds": 600,
+  "analysis_timeout_seconds": 1800,
+  "generators": {
+    "tts": {
+      "id": "tts-ko",
+      "path": "../models/tts-ko",
+      "manifest": "manifests/tts-ko.json",
+      "revision": "0c0e3051f131929182e2c023b9537f8b1c68adfe",
+      "backend": "auto",
+      "timeout_seconds": 900,
+      "manifest_sha256": "94f162e7bb81d5f38e909448f60307432a2d51d51e01f1324011da49dac80f17"
+    },
+    "image": {
+      "id": "sd15-dev",
+      "path": "../models/sd15-dev",
+      "manifest": "manifests/sd15-dev.json",
+      "revision": "451f4fe16113bff5a5d2269ed5ad43b0592e9a14",
+      "backend": "auto",
+      "timeout_seconds": 900,
+      "manifest_sha256": "6800dab19f8d2ade48e5ffd5d297602528bfe52fb2968200f89b317c1c40572d"
+    },
+    "video": {
+      "id": "skyreels-i2v",
+      "path": "../models/skyreels-i2v",
+      "manifest": "manifests/skyreels-i2v.json",
+      "revision": "2ebddae5eaa54f0902c00656b5f705d9aa8c47f4",
+      "backend": "auto",
+      "timeout_seconds": 3600,
+      "manifest_sha256": "68018cbf924bed040e8b852e8d328a94d790318306d8b5f9f9b1b82ebfb63baf"
+    }
+  }
+}

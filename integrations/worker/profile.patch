@@ -1,0 +1,150 @@
+--- a/packages/shared/src/video/render.ts
++++ b/packages/shared/src/video/render.ts
+@@ -2,6 +2,7 @@
+ 
+ export const VIDEO_FIXTURE_PROFILE = { id: 'fixture-i2v', version: 1 } as const;
+ export const VIDEO_SKYREELS_PROFILE = { id: 'skyreels-v2-i2v-540p', version: 1 } as const;
++export const VIDEO_DR_PROFILE = { id: 'skyreels-v2-i2v-540p-fp32', version: 1 } as const;
+ export const VIDEO_SKYREELS_MODEL_REV = '2ebddae5eaa54f0902c00656b5f705d9aa8c47f4';
+ export const VIDEO_SKYREELS_FPS = 24;
+ export const VIDEO_SKYREELS_DIMENSIONS = { '9:16': [544, 960], '16:9': [960, 544], '1:1': [544, 544] } as const;
+@@ -9,6 +10,7 @@
+ export const VIDEO_RENDER_PROFILES = [
+     { ...VIDEO_FIXTURE_PROFILE, label: 'CPU 테스트', maxDurationMs: 60_000, requiresFrame: false },
+     { ...VIDEO_SKYREELS_PROFILE, label: 'SkyReels V2 1.3B · 540p (실험)', maxDurationMs: 4_000, requiresFrame: true },
++    { ...VIDEO_DR_PROFILE, label: 'DumbRunner SkyReels · FP32 (실험)', maxDurationMs: 4_000, requiresFrame: true },
+ ] as const;
+ 
+ export function skyReelsRenderSpec(aspect: VideoAspectRatio, durationMs: number) {
+--- a/packages/backend/src/modules/video/video-queue-input.ts
++++ b/packages/backend/src/modules/video/video-queue-input.ts
+@@ -58,6 +58,15 @@
+         sha256: z.string().regex(/^[a-f0-9]{64}$/), bytes: z.number().int().min(1).max(VIDEO_ORIGINAL_MAX_BYTES),
+     }).optional(),
+ });
++export const drRenderManifest = gpuRenderManifest.omit({ offload: true, gpuUuid: true }).extend({
++    precision: z.literal('fp32'),
++    slotId: slotKey,
++    device: z.enum(['cpu', 'cuda', 'hybrid']),
++    outputFrames: z.number().int().min(6).max(96),
++    inferenceMs: z.number().int().min(0).max(3_600_000),
++    peakVramMiB: z.number().int().min(0).max(2_000_000),
++    original: gpuRenderManifest.shape.original.unwrap(),
++}).refine(m => m.inferenceMs <= m.elapsedMs);
+ export const selectTakeInput = z.strictObject({ takeId: identifier.nullable(), expectedTakeId: identifier.nullable() });
+ export const eventInput = attemptInput.extend({
+     sequence: z.number().int().min(1).max(2_147_483_647),
+--- a/packages/backend/src/modules/video/video-take.service.ts
++++ b/packages/backend/src/modules/video/video-take.service.ts
+@@ -3,7 +3,7 @@
+     ServiceUnavailableException, StreamableFile,
+ } from '@nestjs/common';
+ import { ConfigService } from '@nestjs/config';
+-import { VIDEO_MP4_SINGLE_UPLOAD_BYTES, VIDEO_SKYREELS_PROFILE, skyReelsRenderSpec, type VideoShotInput } from '@gamebox/shared';
++import { VIDEO_MP4_SINGLE_UPLOAD_BYTES, VIDEO_DR_PROFILE, VIDEO_SKYREELS_PROFILE, skyReelsRenderSpec, type VideoShotInput } from '@gamebox/shared';
+ import { execFile } from 'node:child_process';
+ import { mkdtemp, rmdir, unlink, writeFile } from 'node:fs/promises';
+ import { tmpdir } from 'node:os';
+@@ -15,7 +15,7 @@
+ import { ObjectStorageService } from '../../common/object-storage/object-storage.service';
+ import { validated } from './video-input';
+ import { clearMissingOriginal, isMissingVideoObject, verifyStoredVideoFile, type VideoMp4File } from './video-mp4-file';
+-import { attemptInput, gpuRenderManifest, uploadAttemptInput } from './video-queue-input';
++import { attemptInput, drRenderManifest, gpuRenderManifest, uploadAttemptInput } from './video-queue-input';
+ import { VideoQueueService } from './video-queue.service';
+ import { VideoReferenceService } from './video-reference.service';
+ import { originalVideoKey, takeOriginal, type TakeMedia } from './video-render-media';
+@@ -63,13 +63,19 @@
+         }
+         const media = await probePreview(buffer, locator.input, this.config.get<string>('VIDEO_FFPROBE') || 'ffprobe');
+         let worker;
+-        if (locator.input.profile.id === VIDEO_SKYREELS_PROFILE.id) {
++        const dr = locator.input.profile.id === VIDEO_DR_PROFILE.id;
++        if (dr || locator.input.profile.id === VIDEO_SKYREELS_PROFILE.id) {
++            if (locator.input.profile.version !== (dr ? VIDEO_DR_PROFILE.version : VIDEO_SKYREELS_PROFILE.version)) {
++                throw new BadRequestException('지원하지 않는 영상 프로필 버전입니다.');
++            }
+             let reported: unknown;
+             try { reported = JSON.parse(ref.manifest ?? ''); } catch { throw new BadRequestException('GPU 실행 명세가 필요합니다.'); }
+-            worker = validated(gpuRenderManifest, reported);
++            worker = dr ? validated(drRenderManifest, reported) : validated(gpuRenderManifest, reported);
+             const spec = skyReelsRenderSpec(locator.input.timeline.aspectRatio, locator.input.timeline.targetDurationMs);
+             if (media.fps !== spec.fps || media.width !== spec.width || media.height !== spec.height ||
+-                worker.gpuUuid !== locator.slot || media.frames !== spec.frames || worker.inferenceFrames !== spec.inferenceFrames) {
++                ('slotId' in worker ? worker.slotId : worker.gpuUuid) !== locator.slot ||
++                ('outputFrames' in worker && worker.outputFrames !== spec.frames) ||
++                media.frames !== spec.frames || worker.inferenceFrames !== spec.inferenceFrames) {
+                 throw new BadRequestException('GPU 실행 명세와 검증한 영상의 프레임이 일치하지 않습니다.');
+             }
+         }
+@@ -257,7 +263,7 @@
+     try {
+         const { stdout } = await execute(ffprobe, [
+             '-v', 'error', '-protocol_whitelist', 'file', '-f', 'mov', '-enable_drefs', '0', '-show_entries',
+-            'format=duration:stream=codec_type,codec_name,width,height,avg_frame_rate,nb_frames', '-of', 'json', path,
++            'format=duration:stream=codec_type,codec_name,width,height,avg_frame_rate,nb_frames,pix_fmt', '-of', 'json', path,
+         ], { timeout: 6000, maxBuffer: 32_768, windowsHide: true });
+         const report = JSON.parse(stdout);
+         const videos = report.streams.filter((stream: { codec_type: string }) => stream.codec_type === 'video');
+@@ -267,6 +273,7 @@
+         const [fpsNumerator, fpsDenominator] = String(stream?.avg_frame_rate).split('/').map(Number);
+         const fps = fpsNumerator / fpsDenominator;
+         if (videos.length !== 1 || !stream || stream.codec_name !== 'h264' ||
++            (input.profile?.id === VIDEO_DR_PROFILE.id && (report.streams.length !== 1 || stream.pix_fmt !== 'yuv420p')) ||
+             !Number.isInteger(stream.width) || !Number.isInteger(stream.height) ||
+             stream.width < 16 || stream.height < 16 || stream.width > 1920 || stream.height > 1920 ||
+             Math.abs(stream.width / stream.height - ratioW / ratioH) > 0.02 ||
+--- a/packages/backend/src/modules/radio/radio-worker.service.ts
++++ b/packages/backend/src/modules/radio/radio-worker.service.ts
+@@ -26,6 +26,7 @@
+     slotId: slotKey,
+     kinds: z.array(kinds).min(1).max(4),
+     modelRevision: z.string().max(80),
++    speechProvider: z.literal('dumbrunner').optional(),
+ });
+ export const radioRef = z.object({ attempt: z.coerce.number().int().positive(), token: workerSecret });
+ const completed = radioRef
+@@ -73,8 +74,9 @@
+                 process.env.NODE_ENV === 'test' &&
+                 process.env.RADIO_TEST_FIXTURE === '1' &&
+                 process.env.VIDEO_TEST_ORACLE_MODE === 'local-free';
+-            const speechReady =
+-                (data.slotId.startsWith('GPU-') && data.modelRevision === radioQwenRevision) || fixture;
++            const nativeSpeech = data.speechProvider === 'dumbrunner';
++            const speechSlot = data.slotId.startsWith('GPU-') || (nativeSpeech && data.slotId === 'dumbrunner');
++            const speechReady = (speechSlot && data.modelRevision === radioQwenRevision) || (fixture && !nativeSpeech);
+             const enabled = data.kinds.filter((k) => k !== 'speech' || speechReady);
+             if (!enabled.length) return null;
+             const types = Object.fromEntries(enabled.map((k, i) => [`k${i}`, k]));
+@@ -111,6 +113,9 @@
+                     continue;
+                 }
+                 const input = JSON.parse(row.INPUT_DATA);
++                // Leave other voices queued for a worker with the full Python profile.
++                if (nativeSpeech && row.JOB_KIND === 'speech' &&
++                    (input.voice?.speaker !== 'Sohee' || input.voice.modelRevision !== radioQwenRevision)) continue;
+                 if (row.JOB_KIND === 'compose') {
+                     const all =
+                         (
+--- a/packages/backend/src/modules/video/video-export-materials.ts
++++ b/packages/backend/src/modules/video/video-export-materials.ts
+@@ -1,5 +1,5 @@
+ import {
+-    VIDEO_FIXTURE_PROFILE, VIDEO_SKYREELS_MODEL_REV, VIDEO_SKYREELS_PROFILE,
++    VIDEO_DR_PROFILE, VIDEO_FIXTURE_PROFILE, VIDEO_SKYREELS_MODEL_REV, VIDEO_SKYREELS_PROFILE,
+     type VideoExportMaterial, type VideoExportMaterials, type VideoFrameOrigin, type VideoShotInput, type VideoTakeFrameOrigin,
+ } from '@gamebox/shared';
+ import type { DatabaseExecutor } from '../../common/database';
+@@ -16,9 +16,10 @@
+         return { kind: 'model', id, label: 'CPU 테스트 렌더러', revision: profile.version,
+             details: { source: 'GameBox 내장 테스트 렌더러', terms: '렌더 흐름을 확인하기 위해 만든 테스트 영상입니다.' } };
+     }
+-    if (profile?.id === VIDEO_SKYREELS_PROFILE.id && profile.version === VIDEO_SKYREELS_PROFILE.version &&
++    const dr = profile?.id === VIDEO_DR_PROFILE.id && profile.version === VIDEO_DR_PROFILE.version;
++    if ((dr || (profile?.id === VIDEO_SKYREELS_PROFILE.id && profile.version === VIDEO_SKYREELS_PROFILE.version)) &&
+         take.modelRevision === VIDEO_SKYREELS_MODEL_REV) {
+-        return { kind: 'model', id, label: 'SkyReels V2 I2V 1.3B 540P', revision: take.modelRevision,
++        return { kind: 'model', id, label: dr ? 'DumbRunner SkyReels FP32' : 'SkyReels V2 I2V 1.3B 540P', revision: take.modelRevision,
+             details: { source: 'Skywork · Hugging Face', sourceUrl: skyReels,
+                 terms: 'Skywork 라이선스. 해당 모델 버전에 포함된 LICENSE 파일에서 사용 조건을 확인하세요.' } };
+     }
