@@ -60,6 +60,7 @@ Pixels pad(std::span<const uint8_t> src,int w,int h,int width,int height) {
 }
 
 Vec encode_image(const Path& root,const Pixels& image,int width,int height,Progress& p) {
+    p.begin_stage("clip",31);
     const auto cfg=read(root/"image_encoder/config.json");
     const auto prep=read(root/"image_processor/preprocessor_config.json");
     constexpr int d=1280,channels=3*14*14;
@@ -86,8 +87,6 @@ Vec encode_image(const Path& root,const Pixels& image,int width,int height,Progr
     add(x,w.get("vision_model.embeddings.position_embedding.weight",{257,d}));
     x=w.norm(x,"vision_model.pre_layrnorm",d);
     // The I2V pipeline takes hidden_states[-2], before the 32nd layer.
-    p.total=31;
-    p.completed=0;
     for(int i=0;i<31;++i) {
         const auto key="vision_model.encoder.layers."+to_string(i)+".";
         auto norm=w.norm(x,key+"layer_norm1",d);

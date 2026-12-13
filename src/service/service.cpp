@@ -37,7 +37,7 @@ std::filesystem::path sibling_path(const Entry& entry,const std::string& name) {
     return entry.path.parent_path()/std::filesystem::path(std::u8string(name.begin(),name.end()));
 }
 }
-std::string file_digest(const std::filesystem::path& path,VerifiedFiles& locks,const Check& poll) {
+std::string file_digest(const std::filesystem::path& path,VerifiedFiles& locks,const Check& poll,DigestStats* stats) {
     if(poll) poll();
     // Deny writes and renames until the loader has mapped this exact file.
     HANDLE handle=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,
@@ -56,10 +56,17 @@ std::string file_digest(const std::filesystem::path& path,VerifiedFiles& locks,c
     std::vector<unsigned char> block(1<<20);
     for(;;) {
         DWORD n=0;
+        auto t=stats?Clock::now():Clock::time_point{};
         if(!ReadFile(handle,block.data(),DWORD(block.size()),&n,nullptr))
             throw Error(503,"model_unavailable","cannot read model file");
+        if(stats) {
+            stats->read_ms+=elapsed(t);
+            stats->bytes+=n;
+            t=Clock::now();
+        }
         if(!n) break;
         check(BCryptHashData(h.value,block.data(),n,0));
+        if(stats) stats->hash_ms+=elapsed(t);
         if(poll) poll();
     }
     locks.push_back(std::move(file));
@@ -527,6 +534,9 @@ Json Engine::execute(const Input& request,Progress& progress,[[maybe_unused]] Ou
     text_load_ms=0;
     try {
         Json result;
+#ifdef DR_GENERATION
+        if(!request.generates()) clear_generation_context();
+#endif
         if(request.kind==Input::Chat) {
             progress.stage="chat";
             result=chat(request.fields,[&]{progress.check();},progress.emit);

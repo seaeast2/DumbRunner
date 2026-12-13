@@ -139,6 +139,9 @@ class Queue {
     std::thread worker, timer;
 
     void finish(Job& j, int status, Json body) {
+#ifdef DR_GENERATION
+        if(j.output) j.output->finish(status==200);
+#endif
         j.input = {};
         if (status!=200) j.output.reset();
         j.status = status;
@@ -165,6 +168,9 @@ class Queue {
         while (!stopping) {
             sweep();
             auto next = Clock::time_point::max();
+#ifdef DR_GENERATION
+            next=expire_generators(engine.config);
+#endif
             for (const auto& item : jobs) next = std::min(next, item.second->expires);
             for (const auto& j : pending) next = std::min(next, j->progress.deadline);
             if (next == Clock::time_point::max()) changed.wait(lock);
@@ -187,6 +193,7 @@ class Queue {
 #ifdef DR_GENERATION
             j.started = Clock::now();
 #endif
+            j.progress.http = true;
             j.progress.stage = "starting";
             lock.unlock();
             int status = 200;
@@ -413,9 +420,10 @@ public:
             return;
         }
         if (remove) cancel(j);
-        Json body = {{"id", id}, {"status", j->state}, {"stage", j->progress.stage.load()},
-                     {"completed", j->progress.completed.load()}};
-        if(generated) body["total"]=j->progress.total.load();
+        const auto progress=j->progress.snapshot();
+        Json body = {{"id", id}, {"status", j->state}, {"stage", progress.stage},
+                     {"completed", progress.completed}};
+        if(generated) body["total"]=progress.total;
         if (j->status == 200) body["result"] = j->response;
         else if (j->status) {
             body["error"] = j->response.at("error");

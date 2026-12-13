@@ -7,6 +7,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 
 namespace dr::service {
 using Json=nlohmann::json;
@@ -71,6 +72,7 @@ struct Input {
 };
 struct Progress {
     TextSink emit;
+    bool http=false;
     std::atomic<bool> cancel=false;
     std::atomic<const char*> stage="queued";
     std::atomic<int> completed=0;
@@ -78,6 +80,21 @@ struct Progress {
     Clock::time_point queued=Clock::now();
     Clock::time_point deadline=Clock::time_point::max();
     void check() const;
+    // A client may poll while a new stage maps its weights. Publish the
+    // stage name and its counters together, before that work starts.
+    struct Snapshot { const char* stage; int completed,total; };
+    void begin_stage(const char* name,int count) {
+        std::lock_guard guard(transition);
+        completed=0;
+        total=count;
+        stage=name;
+    }
+    Snapshot snapshot() const {
+        std::lock_guard guard(transition);
+        return {stage.load(),completed.load(),total.load()};
+    }
+private:
+    mutable std::mutex transition;
 };
 struct Entry {
     std::filesystem::path path;
@@ -135,7 +152,12 @@ private:
 };
 // Keep the read-only handles alive until the model loader has opened its mappings.
 using VerifiedFiles = std::vector<std::shared_ptr<void>>;
-std::string file_digest(const std::filesystem::path& path,VerifiedFiles& locks,const Check& check);
+struct DigestStats {
+    uint64_t bytes=0;
+    double read_ms=0,hash_ms=0;
+};
+std::string file_digest(const std::filesystem::path& path,VerifiedFiles& locks,const Check& check,
+                        DigestStats* stats=nullptr);
 [[nodiscard]] VerifiedFiles verify_file(const Entry& entry,const Check& check={});
 int number(const Json& fields,const char* key,int fallback,int lo,int hi);
 void only_keys(const Json& fields,std::initializer_list<std::string_view> allowed);

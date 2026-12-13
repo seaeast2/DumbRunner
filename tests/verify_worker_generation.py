@@ -68,5 +68,6 @@ if __name__ == "__main__":
     parser.add_argument("--font", type=Path, default=Path("C:/Windows/Fonts/malgun.ttf"))
     parser.add_argument("--real-speech", action="store_true", help="Use real model weights and normal runner")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="dr-worker-") as temp:
+    # The fixture checkpoint needs lockable ancestors, as in verify_generation.
+    with tempfile.TemporaryDirectory(prefix="dr-worker-", dir=args.exe.resolve().parent) as temp:
         check(args.exe.resolve(), args.worker.resolve(), args.font, args.real_speech, Path(temp))

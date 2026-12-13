@@ -1,4 +1,4 @@
-#include "pipeline.h"
+#include "vae_tiles.h"
 #include "tensor/spatial.h"
 
 namespace dr::gen::sky {
@@ -11,6 +11,7 @@ struct Plane {
 };
 struct History {
     Vec a,b;
+    tensor::SpatialHistory device;
     void push(Vec x) {a=std::move(b);b=std::move(x);}
 };
 enum class Op { Causal, Temporal, Point, Down, Up, SpatialPoint };
@@ -19,6 +20,7 @@ enum class Op { Causal, Temporal, Point, Down, Up, SpatialPoint };
 // own two inputs, independent of other frame rates and other requests.
 struct Wan {
     Weights model;
+    size_t history_budget=0;
     std::map<string,History> history;
     std::map<string,Vec> kernels;
     std::array<float,16> mean,scale;
@@ -62,8 +64,13 @@ struct Wan {
         Plane y(down?x.w/2:up?x.w*2:x.w,down?x.h/2:up?x.h*2:x.h,out);
         tensor::Spatial shape{x.w,x.h,x.c,out,kt,k,down?2:1,down?0:k/2,up,true};
         require(y.w==shape.out_width() && y.h==shape.out_height(),"spatial stride");
+        // Temporal downsampling sometimes advances past.a/b without a
+        // convolution. Only causal layers consume every input in order.
+        if(history_budget && op==Op::Causal && x.c>=32 && out>=32 && past.b.empty())
+            history_budget-=past.device.reserve(x.values.size(),history_budget);
         if(tensor::try_spatial(shape,x.values.data(),past.a.empty()?nullptr:past.a.data(),
-                               past.b.empty()?nullptr:past.b.data(),weights.data(),bias.data(),y.values.data())) {
+                               past.b.empty()?nullptr:past.b.data(),weights.data(),bias.data(),y.values.data(),
+                               &past.device)) {
             if(kt==3) past.push(std::move(x.values));
             return y;
         }
@@ -183,17 +190,34 @@ struct Wan {
         }
         model.progress.check();
         emit(rgb);
-        ++model.progress.completed;
+    }
+
+    void decode_region(Shape s,Data latent,int index,const vae_tiles::Tile& tile,const EmitFrame& emit) {
+        model.progress.check();
+        Plane x(tile.width,tile.height,16);
+        for(int y=0;y<tile.height;++y) {
+            size_t start=(size_t(index)*s.area()+(tile.y+y)*s.width+tile.x)*16;
+            auto row=x.values.data()+size_t(y)*tile.width*16;
+            for(int j=0;j<tile.width*16;++j)
+                row[j]=latent[start+j]*scale[j%16]+mean[j%16];
+        }
+        x=conv("post_quant_conv",std::move(x),16,Op::Point);
+        x=conv("decoder.conv_in",std::move(x),384);
+        decode(middle("decoder.mid_block.",std::move(x)),0,index==0,emit);
     }
 };
+
+void check_shape(Shape s) {
+    require(s.width>0 && s.width<=120 && s.height>0 && s.height<=120 &&
+            s.frames>0 && s.frames<=25,"invalid VAE shape");
+}
 }
 
 Vec encode_vae(const Path& root,Shape s,const Pixels& image,Progress& p) {
+    p.begin_stage("vae_encode",1+(s.frames-1)*4);
     Wan vae(root,p);
     Vec first;
     first.reserve(size_t(s.tokens())*64);
-    p.completed=0;
-    p.total=1+(s.frames-1)*4;
     for(int i=0;i<p.total;++i) {
         Plane x(s.width*8,s.height*8,3);
         require(x.values.size()==image.size(),"first image shape");
@@ -205,18 +229,136 @@ Vec encode_vae(const Path& root,Shape s,const Pixels& image,Progress& p) {
     return first;
 }
 
+static void decode_frames(Wan& vae,Shape s,Data latent,const EmitFrame& emit,Progress& p) {
+    check_shape(s);
+    require(latent.size()==size_t(s.frames)*s.area()*16,"VAE latent size");
+    for(int i=0;i<s.frames;++i)
+        vae.decode_region(s,latent,i,{0,0,s.width,s.height},[&](auto rgb) {
+            emit(rgb);
+            ++p.completed;
+        });
+}
+
 void decode_vae(const Path& root,Shape s,Data latent,const EmitFrame& emit,Progress& p) {
+    p.begin_stage("vae_decode",1+(s.frames-1)*4);
     Wan vae(root,p);
-    p.completed=0;
-    p.total=1+(s.frames-1)*4;
-    for(int i=0;i<s.frames;++i) {
-        p.check();
-        Plane x(s.width,s.height,16);
-        for(size_t j=0;j<x.values.size();++j)
-            x.values[j]=latent[i*x.values.size()+j]*vae.scale[j%16]+vae.mean[j%16];
-        x=vae.conv("post_quant_conv",std::move(x),16,Op::Point);
-        x=vae.conv("decoder.conv_in",std::move(x),384);
-        vae.decode(vae.middle("decoder.mid_block.",std::move(x)),0,i==0,emit);
+    decode_frames(vae,s,latent,emit,p);
+}
+
+namespace vae_tiles {
+std::vector<Tile> split(Shape s,int edge,int overlap) {
+    check_shape(s);
+    require(edge>0 && edge<=120 && overlap>=0 && overlap<=edge/2,"invalid VAE tile overlap");
+    std::vector<Tile> tiles;
+    // A clipped last tile preserves the requested overlap. Shifting it back
+    // would silently increase the overlap and duplicate temporal state.
+    int covered=0;
+    for(int y=0;;y+=edge-overlap) {
+        for(int x=0;;x+=edge-overlap) {
+            Tile tile{x,y,std::min(edge,s.width-x),std::min(edge,s.height-y)};
+            covered+=tile.width*tile.height;
+            // Bound aggregate histories independently of the duration. This
+            // experiment may retain up to twice a 960x544 full-frame history.
+            require(tiles.size()<64 && covered<=2*120*68,"VAE tile history budget exceeded");
+            tiles.push_back(tile);
+            if(x+edge>=s.width) break;
+        }
+        if(y+edge>=s.height) break;
     }
+    return tiles;
+}
+
+Frame::Frame(Shape s,int overlap) {
+    check_shape(s);
+    require(overlap>=0 && overlap<=60,"invalid VAE feather width");
+    width=s.width*8;
+    height=s.height*8;
+    fade=overlap*8;
+    values.resize(width*height*3);
+    weights.resize(width*height);
+}
+
+void Frame::accumulate(Tile tile,std::span<const uint8_t> rgb) {
+    require(tile.x>=0 && tile.x<width/8 && tile.y>=0 && tile.y<height/8 &&
+            tile.width>0 && tile.width<=width/8-tile.x && tile.height>0 && tile.height<=height/8-tile.y,
+            "invalid VAE tile placement");
+    const int left=tile.x*8,top=tile.y*8,w=tile.width*8,h=tile.height*8;
+    require(rgb.size()==size_t(w)*h*3,"VAE tile channel count");
+    // Pixel centers in a shared strip get complementary ramp weights.
+    auto taper=[&](int x,int start,int size,int total) {
+        if(start>0 && x<fade) return (x+.5f)/fade;
+        if(start+size<total && size-x<=fade) return (size-x-.5f)/fade;
+        return 1.f;
+    };
+    for(int y=0;y<h;++y) {
+        const float wy=taper(y,top,h,height);
+        for(int x=0;x<w;++x) {
+            const int dst=(top+y)*width+left+x,src=y*w+x;
+            const float weight=wy*taper(x,left,w,width);
+            weights[dst]+=weight;
+            for(int c=0;c<3;++c) values[dst*3+c]+=weight*rgb[src*3+c];
+        }
+    }
+}
+
+Pixels Frame::finish() const {
+    Pixels rgb(values.size());
+    for(size_t i=0;i<weights.size();++i) {
+        require(std::abs(weights[i]-1.f)<1e-5f,"missing or duplicate VAE tile");
+        for(int c=0;c<3;++c)
+            rgb[i*3+c]=uint8_t(std::nearbyint(std::clamp(values[i*3+c]/weights[i],0.f,255.f)));
+    }
+    return rgb;
+}
+
+Json decode(const Path& root,Shape s,Data latent,int edge,int overlap,const EmitFrame& emit,Progress& p,
+            size_t history_budget) {
+    auto tiles=split(s,edge,overlap);
+    require(latent.size()==size_t(s.frames)*s.area()*16,"VAE latent size");
+    p.begin_stage("vae_decode",1+(s.frames-1)*4);
+    p.check();
+    Wan vae(root,p);
+    vae.history_budget=history_budget;
+    if(history_budget && tiles.size()==1) {
+        // Isolate the temporal cache from tile copies and feather blending.
+        decode_frames(vae,s,latent,emit,p);
+        return {{"tile_count",1},{"device_history_budget_bytes",history_budget},
+                {"device_history_allocated_bytes",history_budget-vae.history_budget}};
+    }
+    // Temporal state belongs to one spatial position in one tile. Packed
+    // convolution kernels and immutable mappings are shared by all tiles.
+    std::vector<decltype(vae.history)> histories(tiles.size());
+    size_t peak_history=0,peak_blend=0;
+    for(int i=0;i<s.frames;++i) {
+        // Keep only the current temporal upsampler group in flight.
+        const int count=i?4:1;
+        std::vector<Frame> group;
+        for(int j=0;j<count;++j) group.emplace_back(s,overlap);
+        peak_blend=std::max(peak_blend,group.front().bytes()*group.size());
+        size_t retained=0;
+        for(size_t t=0;t<tiles.size();++t) {
+            int n=0;
+            vae.history.swap(histories[t]);
+            vae.decode_region(s,latent,i,tiles[t],[&](auto rgb) {
+                require(n<count,"too many VAE tile frames");
+                group[n++].accumulate(tiles[t],rgb);
+            });
+            require(n==count,"missing VAE tile frames");
+            vae.history.swap(histories[t]);
+            for(const auto& pair:histories[t])
+                retained+=(pair.second.a.capacity()+pair.second.b.capacity())*sizeof(float);
+        }
+        peak_history=std::max(peak_history,retained);
+        for(auto& frame:group) {
+            p.check();
+            auto rgb=frame.finish();
+            emit(rgb);
+            ++p.completed;
+        }
+    }
+    return {{"tile_count",tiles.size()},{"peak_retained_history_bytes",peak_history},
+            {"device_history_budget_bytes",history_budget},{"device_history_allocated_bytes",history_budget-vae.history_budget},
+            {"peak_blend_bytes",peak_blend}};
+}
 }
 } // namespace dr::gen::sky

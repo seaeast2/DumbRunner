@@ -649,15 +649,25 @@ __global__ void attention_normalize(float* scores,int nk,float scale) {
     }
     for(int j=i;j<nk;j+=256) row[j]/=reductions[0];
 }
-void full_attention(const float* q,const float* k,const float* v,float* y,float* scores,
-                    int nq,int nk,int heads,int dim,float scale) {
+void attention_scores(const float* q,const float* k,float* scores,int nq,int nk,int heads,int dim) {
     if(nq>=64 && nk>=64)
         block_product<true><<<dim3((nk+63)/64,(nq+63)/64,heads),dim3(16,16)>>>(q,k,nullptr,scores,nq,dim,nk,heads);
     else attention_gemm<true><<<dim3((nk+15)/16,(nq+15)/16,heads),dim3(16,16)>>>(q,k,scores,nq,dim,nk,heads);
+}
+void normalize_scores(float* scores,int nq,int nk,int heads,float scale) {
     attention_normalize<<<nq*heads,256>>>(scores,nk,scale);
+}
+void attention_values(const float* scores,const float* v,float* y,int nq,int nk,int heads,int dim) {
     if(nq>=64 && dim>=64)
         block_product<false><<<dim3((dim+63)/64,(nq+63)/64,heads),dim3(16,16)>>>(scores,v,nullptr,y,nq,nk,dim,heads);
     else attention_gemm<false><<<dim3((dim+15)/16,(nq+15)/16,heads),dim3(16,16)>>>(scores,v,y,nq,nk,dim,heads);
+}
+
+void full_attention(const float* q,const float* k,const float* v,float* y,float* scores,
+                    int nq,int nk,int heads,int dim,float scale) {
+    attention_scores(q,k,scores,nq,nk,heads,dim);
+    normalize_scores(scores,nq,nk,heads,scale);
+    attention_values(scores,v,y,nq,nk,heads,dim);
 }
 
 void attention(float* q, float* k, const float* v, float* out,

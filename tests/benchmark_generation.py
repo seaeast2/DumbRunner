@@ -3,17 +3,49 @@ import argparse
 from contextlib import nullcontext, suppress
 import hashlib
 import json
+import os
 from pathlib import Path
+import platform
 from statistics import median
 import subprocess
 import time
 import wave
 
+from device_samples import DeviceSamples
 from generation_cases import SPEECH, IMAGE, VIDEO
 from verify_http import ROOT, local_server, CHAT, PROMPT
 from verify_generation import JOBS, binary, post_file
 
 WORKER = "6aeb8cfc1a84fff060e2e73638ba8aad9d968316"
+
+
+def git(*args):
+    try:
+        return subprocess.check_output(["git", *args], cwd=ROOT, text=True, timeout=30,
+                                       stderr=subprocess.DEVNULL).strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def environment(config):
+    # Record actual contents, not just the configured expected hashes. Source
+    # revision is the checkout at benchmark time, not proof of how an exe was built.
+    cfg = json.loads(config.read_text(encoding="utf-8-sig"))
+    manifests = {}
+    for role, item in cfg.get("generators", {}).items():
+        path = config.parent / item["manifest"]
+        manifests[role] = dict(sha256=sha(path) if path.is_file() else None,
+                               expected=item["manifest_sha256"], revision=item["revision"],
+                               backend=item["backend"], timeout_s=item["timeout_seconds"])
+    changed = git("status", "--porcelain", "--", "src", "apps", "CMakeLists.txt", "scripts", "tests")
+    switches = ("DR_PROFILE", "DR_SKY_PATH", "DR_SKY_GEMM", "DR_SKY_KV_BLOCKS", "DR_SKY_JOINED",
+                "DR_SKY_BLANK_CACHE", "DR_SKY_VERIFY_CACHE", "DR_SKY_CACHE_MIB", "DR_SKY_KEY_TILE",
+                "DR_SKY_CACHE_POLICY", "DR_SKY_FUSE", "DR_SKY_QKV", "DR_SKY_PINNED",
+                "DR_SKY_VERIFY_TTL_SECONDS", "DR_SKY_PREFETCH", "DR_SKY_RESIDUAL_NORM")
+    return dict(checkout=git("rev-parse", "HEAD"), dirty=None if changed is None else bool(changed),
+                python=platform.python_version(), platform=platform.platform(),
+                options={k: os.environ[k] for k in switches if k in os.environ},
+                threads=cfg.get("threads"), reserve_mib=cfg.get("reserve_mib"), manifests=manifests)
 
 
 def sha(path):
@@ -89,7 +121,7 @@ def generate_http(client, kind, opts, dest, row, save):
             if job["status"] == "succeeded":
                 break
             if job["status"] not in ("queued", "running"):
-                raise RuntimeError(str(job.get("error", job["status"])))
+                raise RuntimeError(job.get("error", {}).get("code", job["status"]))
             time.sleep(1)
         mime = dict(speech="audio/wav", image="image/png", video="video/mp4")[kind]
         payload = binary(client, path+"/content", mime)
@@ -111,17 +143,28 @@ def requests_for_run():
         for repeat in range(1 if args.suite or args.single else args.repeats+3):
             stage = "case" if args.suite else "first" if not repeat else "warmup" if repeat < 3 else "repeat"
             yield args.kind, index, opts, f"{index:02d}-{repeat:02d}.{ext}", stage
+    if args.motion_check:
+        # Keep A -> B -> A and the stationary control on this same server.
+        # These are qualitative checks, never extra samples of the measured run.
+        for index, name in ((1, "left"), (0, "right-again"), (2, "still")):
+            changed = opts.copy()
+            changed[changed.index("--prompt") + 1] = VIDEO[index]
+            yield "video", index, changed, name + ".mp4", "motion"
 
 
-def run(client):
+def run(client, sampler):
     args.out.mkdir(parents=True, exist_ok=False)
     report = dict(executable=sha(args.exe), config=sha(args.config), worker_revision=WORKER,
                   kind=args.kind, transport="http" if client else "cli", cases=[],
-                  input_sha256=sha(args.image) if args.kind == "video" else None)
+                  input_sha256=sha(args.image) if args.kind == "video" else None,
+                  environment=environment(args.config), devices=sampler.devices)
     target = args.out/"report.json"
 
     def save():
-        target.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        report["devices"] = sampler.devices
+        pending = target.with_suffix(".tmp")
+        pending.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        pending.replace(target)
 
     def greedy():
         request = {"model": json.loads(args.config.read_text(encoding="utf-8"))["text"]["id"],
@@ -135,36 +178,74 @@ def run(client):
         cmd = [args.exe, *opts, "--seed", "42", "--output", dest, "--config", args.config]
         row = dict(kind=kind, file=name, index=index, stage=stage,
                    input=hashlib.sha256(json.dumps(opts).encode()).hexdigest())
-        report["cases"].append(row)
+        if stage == "motion":
+            report.setdefault("motion_cases", []).append(row)
+        else:
+            report["cases"].append(row)
         if kind == "video" and args.kind == "demo":
             report["input_sha256"] = sha(args.image)
-        start = time.perf_counter()
         save()
+        sampler.begin()
+        start = time.perf_counter()
+        phase = "request"
         try:
             if client:
                 meta = generate_http(client, kind, opts, dest, row, save)
             else:
                 proc = subprocess.run(cmd, capture_output=True)
                 if proc.returncode:
-                    raise RuntimeError(proc.stderr.decode("utf-8", "replace")[-512:])
+                    raise RuntimeError(f"generation process exited with {proc.returncode}")
                 meta = json.loads(proc.stdout)
             row["wall_s"] = time.perf_counter()-start
+            row["device_samples"] = sampler.end()
             row["result"] = meta
             save()
+            phase = "file_verification"
             duration = verify(dest, meta)
+            if stage == "motion":
+                first = report["cases"][0]["result"]
+                assert meta["input_sha256"] == first["input_sha256"] == report["input_sha256"]
+                assert meta["prompt_sha256"] == hashlib.sha256(VIDEO[index].encode()).hexdigest()
+                if index == 0:
+                    report["right_reproduced"] = meta["sha256"] == first["sha256"]
+                    assert report["right_reproduced"], "A-B-A produced different MP4 bytes"
             row["seconds"] = meta["metrics"]["total_ms"]/1000
             if duration:
                 row["rtf"] = row["seconds"]/duration
             if args.transcribe and kind == "speech":
+                phase = "transcription"
                 read = subprocess.run([args.exe, "transcribe", "--config", args.config, "--input", dest,
-                                       "--language", "ko"], capture_output=True, check=True)
+                                       "--language", "ko"], capture_output=True)
+                if read.returncode:
+                    raise RuntimeError(f"transcription process exited with {read.returncode}")
                 row["transcription"] = json.loads(read.stdout)["text"]
         except Exception as error:
             row.setdefault("wall_s", time.perf_counter()-start)
+            if "device_samples" not in row:
+                row["device_samples"] = sampler.end()
+            row["failure_stage"] = row.get("progress", [phase])[0] if phase == "request" else phase
             row["failure"] = f"{type(error).__name__}: {error}"[-512:]
             save()
-            if not args.suite:
+            if not args.suite and stage != "motion":
                 raise
+        save()
+    worker_exit = 0
+    if args.worker_after:
+        # Only the test-owned loopback server is reused. A fresh Worker job
+        # submits the actual input again, validates RGB24 and encodes both
+        # outputs. Keep this request out of the native MP4 timing samples.
+        from verify_sky_worker import main as render_worker
+        worker_out = args.out / "worker"
+        try:
+            render_worker(["--exe", str(args.exe), "--config", str(args.config),
+                           "--worker", str(args.worker_after), "--image", str(args.image),
+                           "--ffmpeg", str(args.ffmpeg), "--ffprobe", str(args.ffprobe),
+                           "--motion", ("right", "left", "still")[args.prompt_index],
+                           "--size", args.size, "--duration-ms", str(args.duration_ms),
+                           "--keep-rgb", "--out", str(worker_out)], existing=client)
+        except SystemExit as error:
+            worker_exit = error.code
+        report["worker_after"] = dict(exit_code=worker_exit, report="worker/report.json")
         save()
     if args.check_chat:
         report["greedy_after"] = greedy()
@@ -173,15 +254,19 @@ def run(client):
     rows = [r for r in report["cases"] if r["stage"] == "repeat"]
     if rows:
         report["repeat_summary"] = {}
-        metrics = [{**r, **r["result"]["metrics"]} for r in rows]
+        metrics = [{**r, **r["result"], **r["result"]["metrics"]} for r in rows]
         for key in ("wall_s", "seconds", "rtf", "queue_ms", "load_ms", "inference_ms", "encode_ms",
-                    "process_peak_ram_bytes", "peak_gpu_allocated_bytes", "h2d_bytes", "d2h_bytes"):
+                    "process_peak_ram_bytes", "peak_gpu_allocated_bytes", "h2d_bytes", "d2h_bytes",
+                    "gpu_kernel_ms", "gpu_copy_ms", "cache_hit_bytes", "cache_miss_bytes", "umt5_ms",
+                    "clip_ms", "vae_encode_ms", "diffusion_ms", "vae_decode_ms", "gpu_init_ms"):
             values = [r[key] for r in metrics if key in r]
             if values:
                 report["repeat_summary"][key] = dict(median=median(values), minimum=min(values), maximum=max(values))
     save()
-    if any("failure" in r for r in report["cases"]):
+    if any("failure" in r for r in report["cases"] + report.get("motion_cases", [])):
         raise SystemExit("Some cases failed, see report.json")
+    if worker_exit:
+        raise SystemExit(worker_exit)
 
 
 if __name__ == "__main__":
@@ -191,12 +276,17 @@ if __name__ == "__main__":
     parser.add_argument("--kind", required=True, choices=["speech", "image", "video", "demo"])
     parser.add_argument("--image", type=Path)
     parser.add_argument("--http", action="store_true", help="reuse a loopback server and record phase progress")
+    parser.add_argument("--sample-device", action="store_true", help="sample global VRAM via nvidia-smi once per second")
     parser.add_argument("--check-chat", action="store_true", help="check greedy token IDs across generation")
+    parser.add_argument("--motion-check", action="store_true",
+                        help="append left, right again and still prompts to a rightward HTTP video run")
     parser.add_argument("--size", help="image or video size for a single case")
     parser.add_argument("--duration-ms", type=int)
     parser.add_argument("--prompt-index", type=int, help="zero-based fixed prompt in generation_cases.py")
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--ffprobe", type=Path, default=ROOT/".tools/ffmpeg/bin/ffprobe.exe")
+    parser.add_argument("--worker-after", type=Path, help="test a subsequent Worker render on this same HTTP server")
+    parser.add_argument("--ffmpeg", type=Path, help="Worker verification requires a libx264-enabled executable")
     parser.add_argument("--transcribe", action="store_true")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--suite", action="store_true")
@@ -225,5 +315,10 @@ if __name__ == "__main__":
         parser.error("at least five timed repeats required")
     if args.check_chat and not args.http:
         parser.error("--check-chat requires --http")
-    with local_server(args.exe, args.config) if args.http else nullcontext(None) as client:
-        run(client)
+    if args.motion_check and (not args.http or args.kind != "video" or args.suite or args.prompt_index):
+        parser.error("--motion-check requires HTTP video prompt 0 without --suite")
+    if args.worker_after and (not args.http or args.kind != "video" or args.suite or
+                              args.prompt_index > 2 or not args.ffmpeg):
+        parser.error("--worker-after requires HTTP video, prompt 0..2, --ffmpeg and no --suite")
+    with DeviceSamples(args.sample_device) as sampler, (local_server(args.exe, args.config) if args.http else nullcontext(None)) as client:
+        run(client, sampler)

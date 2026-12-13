@@ -101,7 +101,14 @@ class DumbRunnerVideoEngine:
 
     def _encode(self, source_flags, destination, check, preview=False):
         profile = ("24", "4M", "8M") if preview else ("16", "20M", "20M")
+        # Match the native MP4 writer. Convert full-range RGB only once.
+        # For previews let the decoder supply the master's range and matrix.
+        convert = "scale=out_range=tv:out_color_matrix=bt709"
+        if not preview:
+            convert += ":in_range=full"
         command = [self.ffmpeg, "-nostdin", "-v", "error", "-y", *source_flags,
+                   "-vf", convert, "-color_range", "tv", "-colorspace", "bt709",
+                   "-color_primaries", "bt709", "-color_trc", "bt709",
                    "-an", "-c:v", "libx264", "-threads", "1", "-crf", profile[0],
                    "-maxrate", profile[1], "-bufsize", profile[2], "-pix_fmt", "yuv420p",
                    "-movflags", "+faststart", str(destination)]
@@ -139,18 +146,25 @@ class DumbRunnerVideoEngine:
                 raise EngineError("RENDER_ERROR")
 
         reported = 30
+        frames = settings["inference_frames"]
+        stages = {"umt5": (30, 34, 24), "clip": (34, 36, 31), "vae_encode": (36, 40, frames),
+                  "diffusion": (40, 70, STEPS), "vae_decode": (70, 75, frames)}
 
         def progress(status):
             nonlocal reported
             stage = status.get("stage")
             done, total = status.get("completed", 0), status.get("total", 0)
-            start, end = {"umt5": (30, 34), "clip": (34, 36), "vae_encode": (36, 40),
-                          "diffusion": (40, 70), "vae_decode": (70, 75)}.get(stage, (30, 30))
-            if total > 0:
-                value = start + round((end - start) * min(1, max(0, done / total)))
-                if value > reported:
-                    report_progress(value)
-                    reported = value
+            if stage not in stages:
+                return
+            start, end, expected = stages[stage]
+            # Older servers may briefly report the preceding stage's
+            # counters, e.g. diffusion 9/9 before the first of 30 steps.
+            if total != expected or not 0 <= done <= total:
+                return
+            value = start + round((end - start) * done / total)
+            if value > reported:
+                report_progress(value)
+                reported = value
 
         try:
             check()

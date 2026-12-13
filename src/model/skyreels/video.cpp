@@ -50,6 +50,20 @@ void UniPC::advance(Vec& x,Data flow) {
     }
     ++step;
 }
+
+Conditions condition(const Path& root,Shape shape,const Pixels& image,const string& prompt,Progress& p,Json& meta) {
+    Conditions c;
+    auto run=[&](const char* name,auto fn) {
+        auto start=service::Clock::now();
+        tensor::ProfileScope scope(name);
+        fn();
+        meta[string(name)+"_ms"]=service::elapsed(start);
+    };
+    run("umt5",[&]{encode_text(root,prompt,c,p,meta);});
+    run("clip",[&]{c.vision=encode_image(root,image,shape.width*8,shape.height*8,p);});
+    run("vae_encode",[&]{c.first=encode_vae(root,shape,image,p);});
+    return c;
+}
 }
 
 namespace dr::gen {
@@ -69,31 +83,18 @@ void video(const std::filesystem::path& root,const service::Json& fields,int wid
             "unsupported model or scheduler");
     const Shape shape{width/8,height/8,1+(frames-1)/4};
     const auto image=pad(rgb,src_w,src_h,width,height);
-    Conditions c;
     meta["scheduler"]="UniPC-bh2";
     meta["flow_shift"]=5;
     meta["guidance"]=5;
     meta["steps"]=UniPC::steps;
     meta["latent_shape_thwc"]={shape.frames,shape.height,shape.width,16};
+    auto c=condition(root,shape,image,fields.at("prompt").get<string>(),p,meta);
     auto t=service::Clock::now();
-    p.stage="umt5";
-    encode_text(root,fields.at("prompt").get<string>(),c,p,meta);
-    meta["umt5_ms"]=service::elapsed(t);
-    t=service::Clock::now();
-    p.stage="clip";
-    c.vision=encode_image(root,image,width,height,p);
-    meta["clip_ms"]=service::elapsed(t);
-    t=service::Clock::now();
-    p.stage="vae_encode";
-    c.first=encode_vae(root,shape,image,p);
-    meta["vae_encode_ms"]=service::elapsed(t);
-    t=service::Clock::now();
-    p.stage="diffusion";
     auto latent=diffuse(root,shape,c,fields.at("seed").get<uint32_t>(),p,meta);
     c={};
     meta["diffusion_ms"]=service::elapsed(t);
     t=service::Clock::now();
-    p.stage="vae_decode";
+    tensor::ProfileScope scope("vae_decode");
     decode_vae(root,shape,latent,emit,p);
     meta["vae_decode_ms"]=service::elapsed(t);
 }

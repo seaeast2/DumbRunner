@@ -48,17 +48,20 @@ inline void rms(Vec& x,Data scale,float eps=1e-6f) {
 }
 
 // Split queries only. Every row still normalizes over all key positions.
-inline Vec attend(Progress& progress,Data q,Data k,Data v,int heads,int dim) {
+inline Vec attend(Progress& progress,Data q,Data k,Data v,int heads,int dim,
+                  tensor::Payload kv=tensor::Payload::Activation) {
     const int d=heads*dim;
     require(d>0 && !q.empty() && !k.empty() && k.size()==v.size() &&
             k.size()%d==0 && q.size()%d==0,"attention shape");
     Vec out(q.size());
     const int nq=int(q.size()/d),nk=int(k.size()/d);
-    const int batch=tensor::device_attention()?std::min(nq,4096):128;
+    // The device implementation tiles queries internally and can reuse the
+    // same K/V upload for all queries, including the 51,000-token profile.
+    const int batch=tensor::device_attention()?nq:128;
     for(int i=0;i<nq;i+=batch) {
         progress.check();
         tensor::attention(q.data()+size_t(i)*d,k.data(),v.data(),out.data()+size_t(i)*d,
-                         std::min(nq-i,batch),nk,heads,dim,1.f/std::sqrt(float(dim)));
+                         std::min(nq-i,batch),nk,heads,dim,1.f/std::sqrt(float(dim)),kv);
     }
     return out;
 }
@@ -68,7 +71,13 @@ inline Vec attend(Progress& progress,Data q,Data k,Data v,int heads,int dim) {
 struct Weights {
     safetensors::ModelIndex weights;
     Progress& progress;
-    Weights(const Path& file,Progress& p):weights(file),progress(p) {}
+    Weights(const Path& file,Progress& p):weights([&]{
+        const auto part=file.parent_path().filename();
+        tensor::ProfileScope scope(part=="transformer"?"transformer_map":
+                                   part=="vae"?"vae_map":part=="image_encoder"?"clip_map":
+                                   part=="text_encoder"?"umt5_map":"model_map");
+        return safetensors::ModelIndex(file);
+    }()),progress(p) {}
     Data get(const string& key,const tensor::Shape& dims) const {
         const auto& t=weights.tensor(key).view;
         require(t.dtype==tensor::DType::F32 && t.shape==dims,"wrong type or shape for "+key);
@@ -94,8 +103,8 @@ struct Weights {
         tensor::layer_norm(x.data(),w.data(),b.data(),y.data(),int(x.size()/width),width,eps);
         return y;
     }
-    Vec attention(Data q,Data k,Data v,int heads,int dim) const {
-        return attend(progress,q,k,v,heads,dim);
+    Vec attention(Data q,Data k,Data v,int heads,int dim,tensor::Payload kv=tensor::Payload::Activation) const {
+        return attend(progress,q,k,v,heads,dim,kv);
     }
 };
 
@@ -106,6 +115,16 @@ struct Shape {
 };
 struct Conditions {
     Vec text,blank,vision,first;
+};
+// Test-only controls for the same FP32 execution loop used by video(). No
+// dumps, synthetic inputs or schedule overrides are exposed on the server.
+struct Replay {
+    string path;
+    int kv_blocks=-1,steps=30,warmup=0,repeats=0,ffn_bits=32;
+    bool block=false,all_steps=false;
+    std::map<string,Vec> tensors;
+    std::function<void(int,double,const Json&)> measured;
+    std::function<string(const void*,size_t)> storage_digest;
 };
 struct UniPC {
     static constexpr int steps=30;
@@ -122,8 +141,10 @@ void encode_text(const Path& root,const string& prompt,Conditions& c,Progress& p
 Vec encode_image(const Path& root,const Pixels& image,int width,int height,Progress& p);
 Vec encode_vae(const Path& root,Shape s,const Pixels& image,Progress& p);
 void decode_vae(const Path& root,Shape s,Data x,const EmitFrame& emit,Progress& p);
+Conditions condition(const Path& root,Shape s,const Pixels& image,const string& prompt,Progress& p,Json& meta);
 Vec patch(Shape s,Data latent,Data first);
 Vec unpatch(Shape s,Data out);
 void rotate(Shape s,Vec& x);
-Vec diffuse(const Path& root,Shape s,Conditions& c,uint32_t seed,Progress& p,Json& meta);
+Vec noise(size_t count,uint32_t seed);
+Vec diffuse(const Path& root,Shape s,Conditions& c,uint32_t seed,Progress& p,Json& meta,Replay* replay=nullptr);
 } // namespace dr::gen::sky

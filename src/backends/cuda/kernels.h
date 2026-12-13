@@ -15,6 +15,9 @@ void spatial_rows(float* rows,const float* now,const float* older,const float* p
 // Non-causal attention. Scratch is [queries,heads,keys], no KV cache.
 void full_attention(const float* q,const float* k,const float* v,float* y,float* scratch,
                     int queries,int keys,int heads,int dim,float scale);
+void attention_scores(const float* q,const float* k,float* scores,int nq,int nk,int heads,int dim);
+void attention_values(const float* scores,const float* v,float* y,int nq,int nk,int heads,int dim);
+void normalize_scores(float* scores,int nq,int nk,int heads,float scale);
 // Internal ActI8x32 mode for quantized matrices. workspace holds 9*n/32
 // floats (one scale and eight packed words per group of 32 activations).
 void gemv_i8(int type, const void* weight, const float* x, float* y,

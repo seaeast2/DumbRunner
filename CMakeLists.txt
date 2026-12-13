@@ -110,6 +110,24 @@ if(DR_MEDIA)
 endif()
 if(DR_GENERATION)
   target_compile_definitions(dr_core PUBLIC DR_GENERATION=1)
+  target_sources(dr_core PRIVATE src/tensor/sky_cuda.cpp)
+  if(DR_CUDA)
+    set(skyobj "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/sky_kernels.obj")
+    add_custom_command(OUTPUT "${skyobj}"
+      COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>"
+      COMMAND "${CUDAToolkit_NVCC_EXECUTABLE}" ${nvcc_env} -ccbin "${cldir}" -arch=sm_61 -std=c++17 -O3
+        -Xcompiler=$<IF:$<CONFIG:Debug>,/MDd,/MD> -Xcompiler=/utf-8 "-I${PROJECT_SOURCE_DIR}/src"
+        -c "${PROJECT_SOURCE_DIR}/src/backends/cuda/sky.cu" -o "${skyobj}"
+      DEPENDS src/backends/cuda/sky.cu src/backends/cuda/sky.h VERBATIM)
+    target_sources(dr_core PRIVATE "${skyobj}")
+    set(DR_CUBLAS_ROOT "${PROJECT_SOURCE_DIR}/.tools/libcublas-windows-x86_64-12.9.1.4-archive"
+        CACHE PATH "Optional local cuBLAS for FP32 generation comparisons")
+    if(EXISTS "${DR_CUBLAS_ROOT}/include/cublas_v2.h" AND EXISTS "${DR_CUBLAS_ROOT}/bin/cublas64_12.dll")
+      target_include_directories(dr_core SYSTEM PRIVATE "${DR_CUBLAS_ROOT}/include")
+      set_source_files_properties(src/tensor/sky_cuda.cpp PROPERTIES
+          COMPILE_DEFINITIONS "DR_CUBLAS_DLL=L\"${DR_CUBLAS_ROOT}/bin/cublas64_12.dll\"")
+    endif()
+  endif()
   file(GLOB_RECURSE generator_sources CONFIGURE_DEPENDS
     src/model/qwen3_tts/*.cpp src/model/diffusion/*.cpp src/model/skyreels/*.cpp)
   target_sources(dr_core PRIVATE src/service/synthesis.cpp src/media/encode.cpp ${generator_sources})
@@ -117,7 +135,7 @@ endif()
 if(BUILD_TESTING)
   set(dr_tests gguf compiler runtime)
   if(DR_GENERATION)
-    list(APPEND dr_tests synthesis qwen3_tts diffusion skyreels)
+    list(APPEND dr_tests synthesis qwen3_tts diffusion skyreels umt5 vae_tile sky_cuda)
     add_executable(dr_projection_codegen src/compiler/projection_codegen.cpp)
     set(projection "${CMAKE_CURRENT_BINARY_DIR}/projection_avx2.cpp")
     add_custom_command(OUTPUT "${projection}" COMMAND dr_projection_codegen "${projection}"

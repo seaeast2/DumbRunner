@@ -6,6 +6,8 @@ Windows x64용 C++20 로컬 추론 러너입니다. 기본 빌드는 GGUF 텍스
 
 `-Generation`은 기존 멀티모달 기능에 한국어 TTS, Stable Diffusion 1.5, SkyReels V2 I2V의 C++ 추론 경로를 추가합니다. 가중치는 필요한 기능만 설치합니다. [실행·검증 기록](docs/multimodal-generation-validation.md)에서 실제 장치별 검증 상태와 Worker 전환 조건을 먼저 확인하세요.
 
+GTX 1070에서 SkyReels를 실행할 때는 [최적화 계획](docs/multimodal-generation-optimization-plan.md)과 [블록·영상 실측 및 복구 방법](docs/multimodal-generation-optimization-validation.md)을 참고하세요. 기본 CUDA 경로가 FP32 활성값을 GPU에 유지합니다. 이전 계산 경로는 실행 전에 `$env:DR_SKY_PATH='legacy'`로 선택합니다.
+
 ```powershell
 .\scripts\setup-multimodal.ps1
 .\scripts\setup-generation.ps1 -Model tts-ko

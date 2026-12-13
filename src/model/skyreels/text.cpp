@@ -1,5 +1,9 @@
-#include "pipeline.h"
+#include "umt5.h"
+#ifdef DR_CUDA
+#include <cuda_runtime_api.h>
+#endif
 #include <charconv>
+#include <cstring>
 #include <unordered_map>
 #include <numeric>
 #include <windows.h>
@@ -189,38 +193,137 @@ int bucket(int distance) {
     return (distance>0?16:0)+b;
 }
 
-namespace {
-Vec t5_attention(const Weights& w,const string& key,Data input) {
-    int n=int(input.size()/hidden);
-    Vec q=w.linear(input,key+"q",hidden,hidden,false);
-    Vec k=w.linear(input,key+"k",hidden,hidden,false);
-    Vec v=w.linear(input,key+"v",hidden,hidden,false);
-    auto bias=w.get(key+"relative_attention_bias.weight",{32,heads});
-    Vec out(input.size()),scores(n);
-    std::vector<int> offsets(2*n);
-    for(int i=1-n;i<n;++i) offsets[n+i]=bucket(i)*heads;
-    for(int i=0;i<n;++i) {
-        if(i%16==0) w.progress.check();
-        for(int h=0;h<heads;++h) {
-            const float* qh=q.data()+i*hidden+h*dim;
-            float* dst=out.data()+i*hidden+h*dim;
-            for(int j=0;j<n;++j) {
-                auto kh=k.data()+j*hidden+h*dim;
+Vec umt5_detail::attention(Data q,Data k,Data v,Data bias,int count,int width,int prompt_rows,Progress& p) {
+    require(count>0 && width>0 && width<=INT_MAX/count && bias.size()==32ull*count,"T5 heads");
+    const int stride=count*width;
+    require(q.size()==k.size() && k.size()==v.size() && q.size()%stride==0 &&
+            q.size()/stride<=max_tokens+1 && prompt_rows>0 && prompt_rows<=max_tokens &&
+            (q.size()/stride==size_t(prompt_rows) || q.size()/stride==size_t(prompt_rows+1)),
+            "T5 condition rows");
+    Vec out(q.size()),scores(prompt_rows);
+    std::vector<int> offsets(2*prompt_rows);
+    for(int i=1-prompt_rows;i<prompt_rows;++i) offsets[prompt_rows+i]=bucket(i)*count;
+    // Never let EOS of the blank condition participate in the prompt's
+    // relative-position buckets, key set, or softmax normalization.
+    for(int i=0;i<prompt_rows;++i) {
+        if(i%16==0) p.check();
+        for(int h=0;h<count;++h) {
+            const auto channel=h*width;
+            const float* query=q.data()+size_t(i)*stride+channel;
+            float* dst=out.data()+size_t(i)*stride+channel;
+            for(int j=0;j<prompt_rows;++j) {
+                auto key=k.data()+size_t(j)*stride+channel;
                 // UMT5 omits the usual 1/sqrt(head_dim) factor.
-                scores[j]=std::inner_product(qh,qh+dim,kh,0.f)+bias[offsets[n+j-i]+h];
+                scores[j]=std::inner_product(query,query+width,key,0.f)+bias[offsets[prompt_rows+j-i]+h];
             }
-            tensor::softmax(scores.data(),n);
-            for(int j=0;j<n;++j) {
-                auto vh=v.data()+j*hidden+h*dim;
-                for(int d=0;d<dim;++d) dst[d]+=scores[j]*vh[d];
+            tensor::softmax(scores.data(),prompt_rows);
+            for(int j=0;j<prompt_rows;++j) {
+                auto value=v.data()+size_t(j)*stride+channel;
+                for(int d=0;d<width;++d) dst[d]+=scores[j]*value[d];
             }
         }
     }
-    return w.linear(out,key+"o",hidden,hidden,false);
+    // With a single key the blank condition's softmax is exactly one.
+    if(q.size()/stride>size_t(prompt_rows))
+        std::copy_n(v.end()-stride,stride,out.end()-stride);
+    return out;
+}
+
+namespace {
+// A cold, file-backed weight matrix can fault on four distant rows at once
+// when the AVX workers start. Request contiguous pages before dispatching.
+// This is a hint, never a substitute for the checkpoint verification.
+struct ReadAhead {
+    using Fn=BOOL(WINAPI*)(HANDLE,ULONG_PTR,PWIN32_MEMORY_RANGE_ENTRY,ULONG);
+    Fn prefetch=nullptr;
+    double ms=0;
+    uint64_t requested=0,failed=0;
+    ReadAhead() {
+        char value[8]{};
+        size_t n=0;
+        if(getenv_s(&n,value,sizeof value,"DR_SKY_PREFETCH") || (n && (n!=2 || value[0]!='1'))) return;
+        auto address=GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"PrefetchVirtualMemory");
+        static_assert(sizeof(address)==sizeof(prefetch));
+        std::memcpy(&prefetch,&address,sizeof(prefetch));
+    }
+    void layer(const Weights& w,const string& base) {
+        if(!prefetch) return;
+        auto start=service::Clock::now();
+        tensor::ProfileScope scope("umt5_prefetch");
+        std::vector<Data> spans;
+        for(auto name:{"q","k","v","o"})
+            spans.push_back(w.get(base+"0.SelfAttention."+name+".weight",{hidden,hidden}));
+        for(auto name:{"wi_0","wi_1"})
+            spans.push_back(w.get(base+"1.DenseReluDense."+name+".weight",{intermediate,hidden}));
+        spans.push_back(w.get(base+"1.DenseReluDense.wo.weight",{hidden,intermediate}));
+        std::sort(spans.begin(),spans.end(),[](auto a,auto b) {
+            return std::less<const float*>{}(a.data(),b.data());
+        });
+        constexpr size_t chunk=(16ull<<20)/sizeof(float);
+        for(auto span:spans) while(!span.empty()) {
+            w.progress.check();
+            auto page=span.first(std::min(span.size(),chunk));
+            WIN32_MEMORY_RANGE_ENTRY range{const_cast<float*>(page.data()),page.size_bytes()};
+            requested+=page.size_bytes();
+            if(!prefetch(GetCurrentProcess(),1,&range,0)) failed+=page.size_bytes();
+            span=span.subspan(page.size());
+        }
+        ms+=service::elapsed(start);
+    }
+};
+
+void layer(const Weights& w,const string& block,Vec& x,int prompt_rows) {
+    const int rows=int(x.size()/hidden);
+    auto project=[&](Data input,const string& key,int in,int out) {
+        if(rows==prompt_rows) return w.linear(input,key,in,out,false);
+        w.progress.check();
+        auto weights=w.get(key+".weight",{uint64_t(out),uint64_t(in)});
+        require(rows==prompt_rows+1 && input.size()==size_t(rows)*in,"joined UMT5 shape");
+        Vec y(size_t(rows)*out);
+        tensor::linear_with_single(input.data(),weights.data(),y.data(),rows,in,out);
+        return y;
+    };
+    Vec norm=x;
+    rms(norm,w.get(block+"0.layer_norm.weight",{hidden}));
+    {
+        const auto key=block+"0.SelfAttention.";
+        auto q=project(norm,key+"q",hidden,hidden);
+        auto k=project(norm,key+"k",hidden,hidden);
+        auto v=project(norm,key+"v",hidden,hidden);
+        auto bias=w.get(key+"relative_attention_bias.weight",{32,heads});
+        auto out=umt5_detail::attention(q,k,v,bias,heads,dim,prompt_rows,w.progress);
+        add(x,project(out,key+"o",hidden,hidden));
+    }
+    norm=x;
+    rms(norm,w.get(block+"1.layer_norm.weight",{hidden}));
+    auto ff=block+"1.DenseReluDense.";
+    auto gate=project(norm,ff+"wi_0",hidden,intermediate);
+    gelu(gate,true);
+    auto values=project(norm,ff+"wi_1",hidden,intermediate);
+    for(size_t j=0;j<gate.size();++j) gate[j]*=values[j];
+    add(x,project(gate,ff+"wo",intermediate,hidden));
+}
+
+string blank_device(const TextOptions& opts,int rows) {
+    if(!opts.cache_blank || opts.verified_identity.empty()) return {};
+    auto mode=tensor::configured_device();
+    if(mode==tensor::Device::Scalar) return opts.device+"/scalar/cpu";
+    if(mode==tensor::Device::Cpu) return opts.device+"/cpu";
+    if(mode==tensor::Device::Auto && (rows<32 || !tensor::device_attention()))
+        return opts.device+"/auto/cpu";
+#ifdef DR_CUDA
+    int device=0;
+    if(cudaGetDevice(&device)==cudaSuccess)
+        return opts.device+(mode==tensor::Device::Cuda?"/cuda:":"/auto/cuda:")+to_string(device);
+    cudaGetLastError();
+#endif
+    return {};
 }
 }
 
 void encode_text(const Path& root,const string& prompt,Conditions& c,Progress& p,Json& meta) {
+    p.begin_stage("umt5",24);
+    p.check();
     auto cfg=read(root/"text_encoder/config.json");
     require(cfg.at("model_type")=="umt5" && cfg.at("d_model")==hidden &&
             cfg.at("num_heads")==heads && cfg.at("num_layers")==24 &&
@@ -229,6 +332,15 @@ void encode_text(const Path& root,const string& prompt,Conditions& c,Progress& p
     meta["prompt_tokens"]=ids.size();
     meta["truncated_tokens"]=ids.size()>max_tokens?ids.size()-max_tokens:0;
     if(ids.size()>max_tokens) {ids.resize(max_tokens);ids.back()=1;}
+    const auto& opts=umt5_detail::options;
+    const int rows=int(ids.size()),blank_rows=opts.joined?rows+1:1;
+    auto device=blank_device(opts,opts.joined?rows:1);
+    umt5_detail::BlankKey key{root,opts.verified_identity,device,opts.joined,blank_rows>=4};
+    uint64_t ticket=0;
+    Vec blank;
+    if(!device.empty()) blank=umt5_detail::blank.lookup(key,ticket);
+    bool reused=!blank.empty();
+    auto before=tensor::counters();
     Weights w(root/"text_encoder/model.safetensors.index.json",p);
     auto table=w.get("shared.weight",{256384,hidden});
     auto embed=[&](Vec& v,int id) {
@@ -236,33 +348,53 @@ void encode_text(const Path& root,const string& prompt,Conditions& c,Progress& p
         auto row=table.subspan(size_t(id)*hidden,hidden);
         v.insert(v.end(),row.begin(),row.end());
     };
-    for(auto id:ids) embed(c.text,id);
-    embed(c.blank,1);
-    // Interleave the two prompts by layer. Both use only valid keys, then
-    // pad hidden states with zeros for the fixed 512-token cross-attention.
-    p.total=24;
-    p.completed=0;
+    Vec text;
+    text.reserve((ids.size()+1)*hidden);
+    for(auto id:ids) embed(text,id);
+    if(!reused) embed(opts.joined?text:blank,1);
+    bool consistent=true;
+    ReadAhead hints;
     for(int i=0;i<24;++i) {
         const auto block="encoder.block."+to_string(i)+".layer.";
-        for(auto state:{&c.text,&c.blank}) {
-            auto& x=*state;
-            auto norm=x;
-            rms(norm,w.get(block+"0.layer_norm.weight",{hidden}));
-            add(x,t5_attention(w,block+"0.SelfAttention.",norm));
-            norm=x;
-            rms(norm,w.get(block+"1.layer_norm.weight",{hidden}));
-            auto ff=block+"1.DenseReluDense.";
-            auto gate=w.linear(norm,ff+"wi_0",hidden,intermediate,false);
-            gelu(gate,true);
-            auto values=w.linear(norm,ff+"wi_1",hidden,intermediate,false);
-            for(size_t j=0;j<gate.size();++j) gate[j]*=values[j];
-            add(x,w.linear(gate,ff+"wo",intermediate,hidden,false));
+        hints.layer(w,block);
+        tensor::Counters start;
+        if(!device.empty() && !reused && opts.joined) start=tensor::counters();
+        {
+            tensor::ProfileScope profile("umt5_layer",-1,i,opts.joined && !reused?"joined":"prompt");
+            layer(w,block,text,rows);
+        }
+        if(!reused && !opts.joined) {
+            if(!device.empty()) start=tensor::counters();
+            tensor::ProfileScope profile("umt5_layer",-1,i,"blank");
+            layer(w,block,blank,1);
+        }
+        if(!reused && !device.empty()) {
+            auto end=tensor::counters();
+            consistent&=device.ends_with("cpu")?end.gpu_linear==start.gpu_linear:end.cpu_linear==start.cpu_linear;
         }
         p.completed=i+1;
     }
-    for(auto state:{&c.text,&c.blank}) {
-        rms(*state,w.get("encoder.final_layer_norm.weight",{hidden}));
-        state->resize(hidden*max_tokens);
+    auto scale=w.get("encoder.final_layer_norm.weight",{hidden});
+    rms(text,scale);
+    if(!reused) {
+        if(opts.joined) {
+            blank.assign(text.end()-hidden,text.end());
+            text.resize(text.size()-hidden);
+        } else rms(blank,scale);
     }
+    p.check();
+    require(text.size()==ids.size()*hidden && blank.size()==hidden,"unexpected T5 output shape");
+    bool stored=!reused && !device.empty() && consistent &&
+                umt5_detail::blank.commit(std::move(key),ticket,blank);
+    text.resize(hidden*max_tokens);
+    blank.resize(hidden*max_tokens);
+    c.text=std::move(text);
+    c.blank=std::move(blank);
+    auto after=tensor::counters();
+    meta["umt5"]={{"joined",opts.joined},{"blank_cache_hit",reused},{"blank_cache_stored",stored},
+                  {"prefetch_bytes",hints.requested},{"prefetch_failed_bytes",hints.failed},{"prefetch_ms",hints.ms},
+                  {"projection_rows",opts.joined && !reused?rows+1:rows},
+                  {"cpu_linear",after.cpu_linear-before.cpu_linear},{"gpu_linear",after.gpu_linear-before.gpu_linear},
+                  {"h2d_bytes",after.h2d-before.h2d},{"d2h_bytes",after.d2h-before.d2h}};
 }
 } // namespace dr::gen::sky

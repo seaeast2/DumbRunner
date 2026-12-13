@@ -9,6 +9,25 @@ float hsum(__m256 x) {
     v=_mm_hadd_ps(v,v);
     return _mm_cvtss_f32(_mm_hadd_ps(v,v));
 }
+// Store eight consecutive input columns from eight output rows in the
+// 16-column panel. Every store writes a half row, not a strided scalar.
+void transpose8(const __m256* x,float* out) {
+    __m256 pairs[8],quad[8];
+    for(int i=0;i<8;i+=2) {
+        pairs[i]=_mm256_unpacklo_ps(x[i],x[i+1]);
+        pairs[i+1]=_mm256_unpackhi_ps(x[i],x[i+1]);
+    }
+    for(int i=0;i<8;i+=4) {
+        quad[i]=_mm256_shuffle_ps(pairs[i],pairs[i+2],0x44);
+        quad[i+1]=_mm256_shuffle_ps(pairs[i],pairs[i+2],0xee);
+        quad[i+2]=_mm256_shuffle_ps(pairs[i+1],pairs[i+3],0x44);
+        quad[i+3]=_mm256_shuffle_ps(pairs[i+1],pairs[i+3],0xee);
+    }
+    for(int i=0;i<4;++i) {
+        _mm256_storeu_ps(out+i*16,_mm256_permute2f128_ps(quad[i],quad[i+4],0x20));
+        _mm256_storeu_ps(out+(i+4)*16,_mm256_permute2f128_ps(quad[i],quad[i+4],0x31));
+    }
+}
 }
 void linear_bf16_avx(const float* x,const std::byte* w,const float* bias,float* y,
                      int rows,int in,int out,int begin,int end) {
@@ -30,17 +49,46 @@ void linear_bf16_avx(const float* x,const std::byte* w,const float* bias,float* 
 }
 // Use a 4 x 16 register tile. Packing one narrow panel of W also keeps the
 // decoder's one-row case free of a full transposed weight copy.
-void linear_avx(const float* x,const float* w,const float* bias,float* y,int rows,int in,int out,int begin,int end) {
+void linear_avx(const float* x,const float* w,const float* bias,float* y,int rows,int in,int out,int begin,int end,
+                bool last_single) {
     int col=begin;
-    if(rows>=4) {
+    int packed=rows-int(last_single);
+    if(packed>=4) {
         std::vector<float> panel(size_t(in)*16);
         for(;col+16<=end;col+=16) {
-            for(int k=0;k<in;++k)
+            if(last_single) {
+                // Preserve the one-row GEMV reduction order for the empty
+                // condition. Consume each mapped weight while packing it for
+                // the other rows, so we never revisit a cold weight matrix.
+                auto src=x+size_t(packed)*in;
+                __m256 acc[16]{};
+                int k=0;
+                for(;k+8<=in;k+=8) {
+                    auto input=_mm256_loadu_ps(src+k);
+                    for(int j:{0,8}) {
+                        __m256 v[8];
+                        for(int r=0;r<8;++r) {
+                            v[r]=_mm256_loadu_ps(w+size_t(col+j+r)*in+k);
+                            acc[j+r]=_mm256_fmadd_ps(input,v[r],acc[j+r]);
+                        }
+                        transpose8(v,panel.data()+size_t(k)*16+j);
+                    }
+                }
+                for(int j=0;j<16;++j) {
+                    auto weight=w+size_t(col+j)*in;
+                    float sum=hsum(acc[j])+(bias?bias[col+j]:0);
+                    for(int l=k;l<in;++l) {
+                        panel[size_t(l)*16+j]=weight[l];
+                        sum+=src[l]*weight[l];
+                    }
+                    y[size_t(packed)*out+col+j]=sum;
+                }
+            } else for(int k=0;k<in;++k)
                 for(int j=0;j<16;++j) panel[size_t(k)*16+j]=w[size_t(col+j)*in+k];
             auto b0=bias?_mm256_loadu_ps(bias+col):_mm256_setzero_ps();
             auto b1=bias?_mm256_loadu_ps(bias+col+8):_mm256_setzero_ps();
-            for(int r=0;r<rows;r+=4) {
-                int last=std::min(4,rows-r);
+            for(int r=0;r<packed;r+=4) {
+                int last=std::min(4,packed-r);
                 auto a=b0,b=b1,c=b0,d=b1,e=b0,f=b1,g=b0,h=b1;
                 auto src=x+size_t(r)*in;
                 const float* p=panel.data();

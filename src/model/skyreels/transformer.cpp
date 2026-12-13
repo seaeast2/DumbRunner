@@ -1,4 +1,8 @@
 #include "pipeline.h"
+#include "tensor/sky_cuda.h"
+#include <charconv>
+#include <cstdlib>
+#include <optional>
 #include <random>
 #include <numbers>
 
@@ -121,7 +125,7 @@ Vec cross(const Weights& w,Data x,const string& key,Data text,Data image) {
     auto context=[&](Data encoder,const char* kname,const char* vname,const char* norm) {
         auto k=w.linear(encoder,key+kname,d,d);
         rms(k,w.get(key+norm,{d}));
-        return w.attention(q,k,w.linear(encoder,key+vname,d,d),heads,dim);
+        return w.attention(q,k,w.linear(encoder,key+vname,d,d),heads,dim,tensor::Payload::ConditionKV);
     };
     // Text and image have separate softmax partitions.
     auto y=context(text,"to_k","to_v","norm_k.weight");
@@ -129,21 +133,77 @@ Vec cross(const Weights& w,Data x,const string& key,Data text,Data image) {
     return y;
 }
 
-Vec predict(const Weights& w,Shape s,Data tokens,Data temb,Data projected,Data text,Data vision) {
+tensor::SkyBlock views(const Weights& w,int i) {
+    const auto prefix="blocks."+to_string(i)+".";
+    auto linear=[&](const string& name,int in=d,int out=d) {
+        return tensor::SkyBlock::Linear{
+            w.get(prefix+name+".weight",{uint64_t(out),uint64_t(in)}),
+            w.get(prefix+name+".bias",{uint64_t(out)})};
+    };
+    auto weight=[&](const string& name) {return w.get(prefix+name+".weight",{d});};
+    return {linear("attn1.to_q"),linear("attn1.to_k"),linear("attn1.to_v"),linear("attn1.to_out.0"),
+            weight("attn1.norm_q"),weight("attn1.norm_k"),
+            weight("norm2"),w.get(prefix+"norm2.bias",{d}),
+            linear("attn2.to_q"),linear("attn2.to_k"),linear("attn2.to_v"),
+            linear("attn2.add_k_proj"),linear("attn2.add_v_proj"),linear("attn2.to_out.0"),
+            weight("attn2.norm_q"),weight("attn2.norm_k"),weight("attn2.norm_added_k"),
+            linear("ffn.net.0.proj",d,ffn),linear("ffn.net.2",ffn,d)};
+}
+
+struct Input {
+    Vec tokens,temb,projected;
+};
+Input prepare(const Weights& w,Shape s,Data latent,Data first,int step) {
+    tensor::ProfileScope phase("patch");
+    auto rows=patch(s,latent,first);
+    auto kernel=w.get("patch_embedding.weight",{d,36,1,2,2});
+    auto bias=w.get("patch_embedding.bias",{d});
+    Vec tokens(size_t(s.tokens())*d);
+    tensor::linear(rows.data(),kernel.data(),bias.data(),tokens.data(),s.tokens(),144,d);
+    auto t=timestep(w,int(1000*UniPC::sigma(step))),activated=t;
+    silu(activated);
+    return {std::move(tokens),std::move(t),w.linear(activated,"condition_embedder.time_proj",d,6*d)};
+}
+
+struct Network {
+    const Weights& w;
+    Shape shape;
+    tensor::SkyRunner& runner;
+    int layers;
+    std::vector<tensor::SkyBlock> blocks;
+};
+
+Vec predict(const Network& net,const Input& prepared,Data text,Data vision,bool blank) {
+    auto& w=net.w;
+    auto s=net.shape;
+    tensor::ProfileScope branch("predict",-1,-1,blank?"blank":"prompt");
+    const auto& [tokens,temb,projected]=prepared;
+    const bool project_on_device=net.layers==30 && net.runner.resident();
     Vec x(tokens.begin(),tokens.end());
-    for(int i=0;i<30;++i) {
+    for(int i=0;i<net.layers;++i) {
+        w.progress.check();
+        tensor::ProfileScope layer("block",-1,i);
         const auto block="blocks."+to_string(i)+".";
         Vec m(projected.begin(),projected.end());
         add(m,w.get(block+"scale_shift_table",{1,6,d}));
-        auto msa=self(w,s,modulate(x,m),block+"attn1.");
-        residual(x,w.linear(msa,block+"attn1.to_out.0",d,d),Data(m).subspan(2*d,d));
-        msa={};
-        auto ctx=cross(w,w.norm(x,block+"norm2",d,1e-6f),block+"attn2.",text,vision);
-        add(x,w.linear(ctx,block+"attn2.to_out.0",d,d));
-        ctx={};
+        int done=net.runner.enabled()?net.runner.run(i,blank,net.blocks[i],x,m,text,vision,
+                    i==0,!project_on_device && i+1==net.layers):0;
+        if(done==3) continue;
+        if(done<1) {
+            tensor::ProfileScope phase("self");
+            auto msa=self(w,s,modulate(x,m),block+"attn1.");
+            residual(x,w.linear(msa,block+"attn1.to_out.0",d,d),Data(m).subspan(2*d,d));
+        }
+        if(done<2) {
+            tensor::ProfileScope phase("cross");
+            auto ctx=cross(w,w.norm(x,block+"norm2",d,1e-6f),block+"attn2.",text,vision);
+            add(x,w.linear(ctx,block+"attn2.to_out.0",d,d));
+        }
         // The FFN expands width 1536 to 8960. Bound working storage even
         // at 51,000 tokens by finishing one tile before the next.
+        tensor::ProfileScope phase("ffn");
         for(int r=0;r<s.tokens();r+=1024) {
+            w.progress.check();
             auto tile=std::span<float>(x).subspan(r*d,std::min(1024,s.tokens()-r)*d);
             auto input=modulate(tile,Data(m).subspan(3*d));
             auto a=block+"ffn.net.0.proj",b=block+"ffn.net.2";
@@ -158,14 +218,62 @@ Vec predict(const Weights& w,Shape s,Data tokens,Data temb,Data projected,Data t
             residual(tile,delta,Data(m).subspan(5*d,d));
         }
     }
+    if(net.layers==1) return x;
     Vec params(2*d);
     for(int i=0;i<2*d;++i) params[i]=temb[i%d];
     add(params,w.get("scale_shift_table",{1,2,d}));
+    if(project_on_device) {
+        Vec flow(size_t(s.tokens())*64);
+        net.runner.finish(params,{w.get("proj_out.weight",{64,d}),w.get("proj_out.bias",{64})},flow);
+        return unpatch(s,flow);
+    }
     return unpatch(s,w.linear(modulate(x,params),"proj_out",d,64));
 }
 }
 
-Vec diffuse(const Path& root,Shape s,Conditions& c,uint32_t seed,Progress& p,Json& meta) {
+Vec noise(size_t count,uint32_t seed) {
+    require(count%2==0,"expected an even number of random values");
+    // Fixed Box-Muller transform of MT19937 words, shared with reference_video.py.
+    Vec x(count);
+    std::mt19937 generator(seed);
+    for(size_t i=0;i<count;i+=2) {
+        auto radius=std::sqrt(-2*std::log((generator()+.5)/4294967296.));
+        auto angle=2*std::numbers::pi*((generator()+.5)/4294967296.);
+        x[i]=float(radius*std::cos(angle));
+        x[i+1]=float(radius*std::sin(angle));
+    }
+    return x;
+}
+
+namespace {
+string environment(const char* key,const char* fallback) {
+    char* raw=nullptr;
+    size_t count=0;
+    require(_dupenv_s(&raw,&count,key)==0,"cannot read environment");
+    std::unique_ptr<char,decltype(&std::free)> owned(raw,&std::free);
+    return raw && *raw?raw:fallback;
+}
+int kv_count() {
+    auto value=environment("DR_SKY_KV_BLOCKS","30");
+    int n=0;
+    auto end=value.data()+value.size();
+    auto [stop,error]=std::from_chars(value.data(),end,n);
+    require(error==std::errc{} && stop==end && n>=0 && n<=30,"DR_SKY_KV_BLOCKS must be 0..30");
+    return n;
+}
+}
+
+Vec diffuse(const Path& root,Shape s,Conditions& c,uint32_t seed,Progress& p,Json& meta,Replay* replay) {
+    tensor::ProfileScope diffusion("diffusion");
+    const bool block=replay && replay->block;
+    const int steps=replay?replay->steps:UniPC::steps;
+    const int runs=replay?1+replay->warmup+replay->repeats:1;
+    require(steps==1 || steps==UniPC::steps,"unsupported replay schedule");
+    p.begin_stage("diffusion",steps);
+    const string path=replay && !replay->path.empty()?replay->path:environment("DR_SKY_PATH","resident");
+    const bool cross_on_device=path=="cross" || path=="block" || path=="resident";
+    const int kv=!cross_on_device?0:replay && replay->kv_blocks>=0?replay->kv_blocks:kv_count();
+    const auto start=service::Clock::now();
     auto cfg=read(root/"transformer/config.json");
     require(cfg.at("_class_name")=="SkyReelsV2Transformer3DModel" && cfg.at("num_layers")==30 &&
             cfg.at("num_attention_heads")==heads && cfg.at("attention_head_dim")==dim &&
@@ -173,41 +281,76 @@ Vec diffuse(const Path& root,Shape s,Conditions& c,uint32_t seed,Progress& p,Jso
             cfg.at("num_frame_per_block")==1 && cfg.at("inject_sample_info")==false,
             "unsupported transformer config");
     Weights w(root/"transformer/diffusion_pytorch_model.safetensors.index.json",p);
-    tensor::WeightCache cache(w.weights);
-    p.completed=0;
-    p.total=UniPC::steps;
-    project(w,c);
-    Vec x(size_t(s.tokens())*64);
-    // Fixed Box-Muller transform of MT19937 words, shared with reference_video.py.
-    std::mt19937 generator(seed);
-    for(size_t i=0;i<x.size();i+=2) {
-        auto radius=std::sqrt(-2*std::log((generator()+.5)/4294967296.));
-        auto angle=2*std::numbers::pi*((generator()+.5)/4294967296.);
-        x[i]=float(radius*std::cos(angle));
-        x[i+1]=float(radius*std::sin(angle));
+    meta["transformer_map_ms"]=service::elapsed(start);
+    const int ffn_bits=replay?replay->ffn_bits:32;
+    tensor::SkyRunner runner(s.width,s.height,s.frames,path,kv,[&]{p.check();},ffn_bits);
+    require(ffn_bits==32 || (runner.enabled() && (path=="block" || path=="resident")),
+            "experimental FFN storage requires CUDA block or resident execution");
+    std::optional<tensor::WeightCache> cache;
+    Network net{w,s,runner,block?1:30,{}};
+    if(!runner.enabled()) cache.emplace(w.weights);
+    else {
+        if(auto bytes=runner.host_cache_limit()) cache.emplace(w.weights,bytes);
+        for(int i=0;i<net.layers;++i) net.blocks.push_back(views(w,i));
     }
-    auto samples=[&](const string& key) {
+    meta["requested_path"]=path;
+    meta["effective_path"]=runner.enabled()?path:"legacy";
+    meta["kv_blocks"]=kv;
+    {
+        tensor::ProfileScope scope("condition_projection");
+        project(w,c);
+    }
+    const Vec initial=noise(size_t(s.tokens())*64,seed);
+    auto samples=[&](const string& key,const Vec& x) {
         meta["latent_samples"][key]=Vec(x.begin(),x.begin()+8);
+        if(replay) replay->tensors[key]=x;
     };
-    samples("initial");
-    auto kernel=w.get("patch_embedding.weight",{d,36,1,2,2});
-    auto bias=w.get("patch_embedding.bias",{d});
-    UniPC scheduler;
-    for(int i=0;i<UniPC::steps;++i) {
-        p.check();
-        auto rows=patch(s,x,c.first);
-        Vec tokens(size_t(s.tokens())*d);
-        tensor::linear(rows.data(),kernel.data(),bias.data(),tokens.data(),s.tokens(),144,d);
-        auto t=timestep(w,int(1000*UniPC::sigma(i))),activated=t;
-        silu(activated);
-        Vec proj=w.linear(activated,"condition_embedder.time_proj",d,6*d);
-        auto predicted=predict(w,s,tokens,t,proj,c.text,c.vision);
-        auto blank=predict(w,s,tokens,t,proj,c.blank,c.vision);
-        for(size_t j=0;j<x.size();++j) predicted[j]=blank[j]+5*(predicted[j]-blank[j]);
-        scheduler.advance(x,predicted);
-        require(std::all_of(x.begin(),x.end(),[](float v){return std::isfinite(v);}),"nonfinite latent");
-        if(i==0 || i==14 || i==29) samples(to_string(i+1));
-        p.completed=i+1;
+    samples("initial",initial);
+    Input fixed;
+    if(block) {
+        fixed=prepare(w,s,initial,c.first,0);
+        replay->tensors["tokens"]=fixed.tokens;
+        replay->tensors["modulation"]=fixed.projected;
+        replay->tensors["context"]=c.text;
+        replay->tensors["image_context"]=c.vision;
+    }
+    meta["transformer_setup_ms"]=service::elapsed(start);
+    Vec x;
+    for(int run=0;run<runs;++run) {
+        p.completed=0;
+        auto before=tensor::counters();
+        auto tick=service::Clock::now();
+        if(block) {
+            tensor::ProfileScope step("step",1);
+            x=predict(net,fixed,c.text,c.vision,false);
+            p.completed=1;
+        } else {
+            // Never carry scheduler history between repetitions.
+            UniPC scheduler;
+            x=initial;
+            for(int i=0;i<steps;++i) {
+                p.check();
+                tensor::ProfileScope step("step",i+1);
+                auto input=prepare(w,s,x,c.first,i);
+                auto predicted=predict(net,input,c.text,c.vision,false);
+                auto blank=predict(net,input,c.blank,c.vision,true);
+                for(size_t j=0;j<x.size();++j) predicted[j]=blank[j]+5*(predicted[j]-blank[j]);
+                scheduler.advance(x,predicted);
+                require(std::all_of(x.begin(),x.end(),[](float v){return std::isfinite(v);}),"nonfinite latent");
+                if(run+1==runs && (i==0 || i==14 || i==29 || (replay && replay->all_steps)))
+                    samples(to_string(i+1),x);
+                p.completed=i+1;
+            }
+        }
+        const auto ms=service::elapsed(tick);
+        if(replay && replay->measured) replay->measured(run,ms,tensor::stats_json(before,tensor::counters()));
+    }
+    if(block) replay->tensors["block"]=x;
+    meta["sky_cuda"]=runner.stats();
+    if(replay && ffn_bits!=32 && replay->storage_digest) {
+        auto audit=service::Clock::now();
+        meta["ffn_storage_manifest"]=runner.packed_ffn_manifest(replay->storage_digest);
+        meta["ffn_storage_audit_ms"]=service::elapsed(audit);
     }
     return x;
 }

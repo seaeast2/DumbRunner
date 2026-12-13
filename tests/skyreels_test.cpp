@@ -1,4 +1,5 @@
 #include "model/skyreels/pipeline.h"
+#include "sky_replay.h"
 #include <iostream>
 #include <numeric>
 using namespace dr::gen::sky;
@@ -94,6 +95,76 @@ void cancellation() {
     require(stopped,"model lookup before cancellation");
 }
 
+void stage_progress() {
+    Progress p;
+    Json meta;
+    Conditions c;
+    const Shape shape{68,68,3};
+    const Path missing="skyreels_test_no_checkpoint";
+    auto check=[&](const char* stage,int total,auto fn) {
+        // Stop on the first file access, before any projection. The server
+        // must already report the new stage and never the previous 9/9.
+        p.completed=p.total.load();
+        bool stopped=false;
+        try {fn();} catch(const std::runtime_error&) {stopped=true;}
+        const auto current=p.snapshot();
+        require(stopped && std::string_view(current.stage)==stage && current.completed==0 && current.total==total,
+                string("stale progress in ")+stage);
+    };
+    check("umt5",24,[&]{encode_text(missing,"",c,p,meta);});
+    check("clip",31,[&]{encode_image(missing,{},544,544,p);});
+    check("vae_encode",9,[&]{encode_vae(missing,shape,{},p);});
+    check("diffusion",30,[&]{diffuse(missing,shape,c,42,p,meta);});
+    check("vae_decode",9,[&]{decode_vae(missing,shape,{},{},p);});
+}
+
+void replay_inputs() {
+    const Vec expected={.40402609f,-1.3419671f,.12913108f,.29053143f,
+                        .14650860f,-.77620959f,-.83114046f,-.57907993f};
+    auto a=noise(8,42),b=noise(8,43);
+    require(a!=b && a==noise(8,42),"request-local RNG");
+    require(replay::errors(a,expected).at("within_unit_tolerance")==true,"NumPy noise parity");
+    a[5]+=1;
+    auto err=replay::errors(a,expected);
+    require(err.at("first_excess")==5 && err.at("exceedances")==1 &&
+            err.at("within_relative_l2")==false,"full tensor mismatch location");
+    for(auto [ms,n,m]:std::array<std::array<int,3>,4>{{{250,3468,6120},{1000,8092,14280},
+                                                        {2000,15028,26520},{4000,28900,51000}}}) {
+        int t=1+(dr::service::frame_count(ms).inference-1)/4;
+        require(Shape{68,68,t}.tokens()==n && Shape{68,120,t}.tokens()==m &&
+                Shape{120,68,t}.tokens()==m,"replay token counts");
+    }
+}
+
+// 67 keys ensure a nonempty last tile even for a forced 64-key split.
+// Compare every row to a double-precision softmax over the full key axis.
+void attention_edges() {
+    constexpr int keys=67,dim=4,heads=2,d=dim*heads;
+    auto k=noise(keys*d,77),v=noise(keys*d,88),q=noise(3*d,99);
+    Vec expected(q.size());
+    for(int r=0;r<3;++r) for(int h=0;h<heads;++h) {
+        std::array<double,dim> weighted{};
+        double sum=0;
+        for(int j=0;j<keys;++j) {
+            double logit=0;
+            for(int u=0;u<dim;++u)
+                logit+=double(q[r*d+h*dim+u])*k[j*d+h*dim+u];
+            double factor=std::exp(logit*.5);
+            sum+=factor;
+            for(int u=0;u<dim;++u) weighted[u]+=factor*v[j*d+h*dim+u];
+        }
+        for(int u=0;u<dim;++u) expected[r*d+h*dim+u]=float(weighted[u]/sum);
+    }
+    for(int n:{4095,4096,4097}) {
+        Vec query(size_t(n)*d);
+        for(size_t i=0;i<query.size();++i) query[i]=q[i%q.size()];
+        Progress p;
+        auto y=attend(p,query,k,v,heads,dim);
+        for(size_t i=0;i<y.size();++i)
+            require(close(y[i],expected[i%expected.size()]),"query boundary or softmax partition");
+    }
+}
+
 // Stage 0. Exercise the real 544x544, 9-frame attention shape without
 // allocating a dense attention matrix. Optionally inspect the installed
 // tokenizer and largest text-encoder shard, independently of generation.
@@ -166,6 +237,10 @@ void probe(const Path& root,bool cuda) {
         report["h2d_bytes"]=stats.h2d;
         report["d2h_bytes"]=stats.d2h;
         report["peak_workspace"]=stats.peak_workspace;
+        Progress p;
+        tensor::Workspace workspace([&]{p.check();});
+        attention_edges();
+        report["query_boundaries_verified"]=true;
     }
     std::cout<<report.dump()<<'\n';
 }
@@ -173,10 +248,18 @@ void probe(const Path& root,bool cuda) {
 
 int main(int argc,char** argv) {
     try {
+        if(argc>1 && std::string_view(argv[1])=="--replay") {
+            replay::run(argc,argv);
+            return 0;
+        }
         tokenizer();
         geometry();
         scheduler();
         cancellation();
+        stage_progress();
+        replay_inputs();
+        dr::tensor::configure(dr::tensor::Device::Cpu);
+        attention_edges();
         if(argc>1 && std::string_view(argv[1])=="--probe") {
             bool cuda=argc>2 && std::string_view(argv[2])=="--cuda";
             int arg=cuda?3:2;

@@ -1,14 +1,20 @@
 #include "tensor/ops.h"
 #include "tensor/spatial.h"
+#include "runtime/budget.h"
 #include "runtime/session.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <iostream>
 #include <numeric>
 #include <stdexcept>
 
 using namespace dr;
 using Vec=std::vector<float>;
+
+#if defined(DR_GENERATION) && defined(DR_CUDA)
+namespace dr::tensor::testing { extern thread_local size_t attention_budget; }
+#endif
 
 namespace {
 Vec values(size_t n,int seed) {
@@ -23,6 +29,65 @@ void compare(const Vec& expected,const Vec& actual) {
             throw std::runtime_error("tensor numerical mismatch");
 }
 #ifdef DR_CUDA
+#ifdef DR_GENERATION
+void streamed_attention() {
+    constexpr int nq=137,nk=213,heads=3,dim=16,d=heads*dim;
+    auto q=values(nq*d,3),k=values(nk*d,11),v=values(nk*d,7);
+    // Later keys can shift the softmax maximum. The first and final query
+    // tiles also have different lengths under the default 64 KiB budget.
+    for(size_t i=(nk/2)*d;i<k.size();++i) k[i]*=18;
+    Vec expected(q.size()),result(q.size());
+    auto call=[&](Vec& out) {
+        tensor::attention(q.data(),k.data(),v.data(),out.data(),nq,nk,heads,dim,.25f,tensor::Payload::ConditionKV);
+    };
+    tensor::configure(tensor::Device::Scalar,1);
+    call(expected);
+    using tensor::testing::attention_budget;
+    struct Reset { ~Reset(){tensor::testing::attention_budget=SIZE_MAX;} } reset;
+    char value[16]{};
+    size_t length=0;
+    if(getenv_s(&length,value,sizeof value,"DR_TEST_ATTENTION_BYTES")!=0)
+        throw std::runtime_error("invalid DR_TEST_ATTENTION_BYTES");
+    attention_budget=length>1?std::stoull(value):65536;
+    if(attention_budget<16384 || attention_budget>65536)
+        throw std::runtime_error("DR_TEST_ATTENTION_BYTES must be 16384..65536");
+    for(auto device:{tensor::Device::Cuda,tensor::Device::Auto}) {
+        tensor::configure(device);
+        {
+            tensor::Workspace workspace([]{});
+            call(result);
+            compare(expected,result);
+        }
+        auto c=tensor::counters();
+        auto kv=c.copies.at(size_t(tensor::Payload::ConditionKV));
+        if(c.gpu_attention!=1 || c.cpu_attention || c.fallback_reasons["attention_streamed_kv"]!=1 ||
+           c.peak_workspace>attention_budget || c.live || kv.h2d_calls<4 || kv.h2d%(8ull*nk*d) ||
+           c.h2d!=kv.h2d+q.size()*4 || c.d2h!=q.size()*4)
+            throw std::runtime_error("streamed attention budget or counters");
+    }
+    struct Cancel {};
+    int polls=0;
+    tensor::configure(tensor::Device::Cuda);
+    try {
+        tensor::Workspace workspace([&]{if(++polls==3) throw Cancel{};});
+        call(result);
+        throw std::runtime_error("missing key tile cancellation");
+    } catch(const Cancel&) {}
+    if(tensor::counters().live) throw std::runtime_error("streamed attention cleanup");
+    // One key, one query, output, partial, scores and four state words per head.
+    constexpr size_t minimum=4*(5*d+5*heads);
+    attention_budget=minimum-1;
+    tensor::Workspace workspace([]{});
+    try {
+        call(result);
+        throw std::runtime_error("strict CUDA silently fell back");
+    } catch(const BudgetExceeded&) {}
+    tensor::configure(tensor::Device::Auto);
+    call(result);
+    if(tensor::counters().cpu_attention!=1) throw std::runtime_error("missing CPU attention fallback");
+    compare(expected,result);
+}
+#endif
 void spatial_generators() {
     using tensor::Spatial;
     tensor::configure(tensor::Device::Cuda);
@@ -56,6 +121,33 @@ void spatial_generators() {
             ref[i*s.output+o]=float(sum);
         }
         compare(ref,actual);
+        if(s.time==3) {
+            tensor::SpatialHistory history;
+            const size_t bytes=x.size()*sizeof(float);
+            if(history.reserve(x.size(),3*bytes-1) || history.reserve(x.size(),3*bytes)!=3*bytes)
+                throw std::runtime_error("temporal cache budget");
+            Vec past,last;
+            for(int t=0;t<7;++t) {
+                auto input=values(x.size(),7+t);
+                auto project=[&](Vec& output,tensor::SpatialHistory* ring) {
+                    if(!tensor::try_spatial(s,input.data(),past.empty()?nullptr:past.data(),
+                            last.empty()?nullptr:last.data(),weight.data(),bias.data(),output.data(),ring))
+                        throw std::runtime_error("temporal CUDA fallback");
+                };
+                project(ref,nullptr);
+                const auto before=tensor::counters();
+                project(actual,&history);
+                auto after=tensor::counters();
+                if(ref!=actual || after.cache_hit_bytes-before.cache_hit_bytes!=bytes*std::min(t,2) ||
+                   after.h2d-before.h2d!=bytes+(weight.size()+bias.size())*sizeof(float))
+                    throw std::runtime_error("temporal frame reuse");
+                past=std::move(last);
+                last=std::move(input);
+            }
+            history.reset();
+            if(tensor::counters().cache_reserved || tensor::counters().cache_used)
+                throw std::runtime_error("temporal cache leak");
+        }
     }
 }
 void generation() {
@@ -127,6 +219,9 @@ int main(){
         if(!device_info().starts_with("CUDA unavailable")) {
             run(tensor::Device::Cuda);
             generation();
+#ifdef DR_GENERATION
+            streamed_attention();
+#endif
             spatial_generators();
             Vec host(65536,1),y(65536);
             tensor::configure(tensor::Device::Auto,2,SIZE_MAX);

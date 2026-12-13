@@ -51,7 +51,14 @@ def main():
         with Image.open(BytesIO(png)) as image:
             assert image.mode == "RGB" and image.format == "PNG" and image.size == (71, 53)
         calls.append(kind)
+        progress({"stage": "umt5", "completed": 24, "total": 24})
+        progress({"stage": "clip", "completed": 24, "total": 24})
+        progress({"stage": "vae_encode", "completed": 9, "total": 9})
+        progress({"stage": "diffusion", "completed": 9, "total": 9})
+        progress({"stage": "diffusion", "completed": 0, "total": 30})
         progress({"stage": "diffusion", "completed": 15, "total": 30})
+        progress({"stage": "vae_decode", "completed": 30, "total": 30})
+        progress({"stage": "vae_decode", "completed": 1, "total": 9})
         raw = b"".join(bytes([25*i, 50, 200])*(544*544) for i in range(6))
         destination.write_bytes(raw)
         return {"width": 544, "height": 544, "frames": 6, "inference_frames": 9, "seed": 42,
@@ -64,6 +71,7 @@ def main():
         cmd = [args.ffprobe, "-v", "error", "-show_streams", "-of", "json", str(path)]
         stream, = json.loads(subprocess.check_output(cmd))["streams"]
         assert stream["codec_name"] == "h264" and stream["pix_fmt"] == "yuv420p"
+        assert stream["color_range"] == "tv" and stream["color_space"] == "bt709"
         assert stream["width"] == stream["height"] == 544
         assert stream["r_frame_rate"] == "24/1" and int(stream["nb_frames"]) == 6
 
@@ -75,7 +83,7 @@ def main():
         events = []
         assert engine.render(job, root, image, lambda: True, events.append) is None and not calls
         preview = engine.render(job, root, image, lambda: False, events.append)
-        assert events == [55, 75, 80]
+        assert events == [34, 40, 55, 71, 75, 80]
         original = root / "original.mp4"
         for path in (original, preview):
             inspect(path)
