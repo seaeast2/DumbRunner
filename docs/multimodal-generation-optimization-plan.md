@@ -190,9 +190,10 @@ python tests/benchmark_generation.py --exe $dr --config $cfg --kind video --http
 
 ### 6.2 단계별 합격 조건
 
-- [ ] **성능**　블록 시험은 예열 2회 후 최소 5회 측정한다. 후보가 좁혀지면 전체 클립도 최초 요청, 예열 2회, 반복 5회로 측정하고 중앙값과 범위를 공개한다. CLI는 새 프로세스, HTTP는 동일 서버를 사용한다. 캐시가 없는 첫 요청과 반복 요청을 섞지 않는다.
+- [x] **성능**　블록 시험은 예열 2회 후 최소 5회 측정한다. 후보가 좁혀지면 전체 클립도 최초 요청, 예열 2회, 반복 5회로 측정하고 [중앙값과 범위](multimodal-generation-optimization-validation.md#반복-측정)를 공개한다. CLI는 새 프로세스, HTTP는 동일 서버를 사용한다. 캐시가 없는 첫 요청과 반복 요청을 섞지 않는다.
 - [x] **수치**　같은 초기 잡음·가중치로 FP32 단위 시험에서 `절대오차 ≤ 1e-5 + 1e-4 × |기준값|`을 확인한다. 전체 잠재값은 1·15·30단계에서 최대 절대오차·상대 L2·최초 초과 위치를 기록한다. FP32 상대 L2 목표는 0.001 이하다. [기존 영상 비교 도구](../scripts/reference_video.py)의 단계별 8개 표본을 전체 텐서 비교로 확장한다.
 - [ ] **품질**　원본 RGB와 끝까지 디코딩한 무음 MP4의 크기·장수·PTS·색 범위를 확인한다. 오른쪽·왼쪽·정지 지시를 같은 첫 장으로 비교한다. 3차 결과도 고정 카메라와 느린 출발 조건에서 미달했다. 기존 결과와 비슷하다는 이유로 동작 평가를 통과시키지 않는다.
+  - [검증 결과](multimodal-generation-optimization-validation.md#같은-서버의-최종-확인)에서 250ms 원본·미리보기 재생은 세 규격 모두 통과했다. 같은 서버의 동작 대조는 0/3으로 품질 미달이다. [규격별 시험](multimodal-generation-optimization-validation.md#규격별-비교-보고서)에서 1·2·4초는 모두 기한이 만료됐다. 영상 프로필 자동 등록은 보류한다.
 - [x] **안정성**　메모리 부족, 해시 불일치, 큐 대기, 실행 중 취소, 서버 재시작을 시험한다. 요청 A→B→A에서 상태가 섞이지 않아야 한다. 소형 요청 20회 후 임시 파일과 GPU 메모리의 지속 증가가 없고 다음 생성과 채팅이 성공해야 한다.
 - [x] **회귀**　텍스트·멀티모달·생성 빌드 각각의 CPU·CUDA CTest를 실행한다. [생성 API](../tests/verify_generation.py), [기존 HTTP](../tests/verify_http.py), [라디오](../tests/verify_radio.py), [Worker 복구](../tests/verify_worker_recovery.py)와 [합성](../tests/verify_generation_demo.py)을 확인한다. 공유 커널 변경 시 SD 1.5와 Qwen3-TTS의 기존 수치 시험도 재실행한다.
 

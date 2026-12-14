@@ -85,7 +85,7 @@
      overlay = Image.new("RGBA", canvas.size, (0,0,0,0))
 --- a/workers/video/src/ssulvideo_worker/runner.py
 +++ b/workers/video/src/ssulvideo_worker/runner.py
-@@ -1,19 +1,22 @@
+@@ -1,19 +1,25 @@
  from errno import ENOSPC
  from concurrent.futures import ThreadPoolExecutor, as_completed
 +import importlib.util
@@ -107,10 +107,13 @@
  from .transport import RequestFailed, WorkerApi
  
 +DR_SLOT = "dumbrunner"
++# Heartbeats advertise the entire FP32 v1 profile. Local model readiness
++# cannot qualify all 12 playback cases and 10 motion checks for new leases.
++DR_VIDEO_PROFILE_QUALIFIED = False
  FIXTURE_PROFILE = {"id": "fixture-i2v", "version": 1}
  FIXTURE_SLOT = {"id": "fixture", "label": "CPU fixture", "available": True, "profiles": [FIXTURE_PROFILE]}
  RESOLUTION = {"9:16": (360, 640), "16:9": (640, 360), "1:1": (480, 480)}
-@@ -192,7 +195,9 @@
+@@ -192,7 +198,9 @@
              return
          job = lease["job"]
          try:
@@ -121,7 +124,7 @@
                  inference_settings(job)
              else:
                  fixture_input(job)
-@@ -221,7 +226,9 @@
+@@ -221,7 +229,9 @@
                          stopped()
                          return
                      if engine:
@@ -132,7 +135,7 @@
                                                 lambda progress: keeper.event("rendering", progress))
                      else:
                          output = render_fixture(job, output_dir, ffmpeg, image, keeper.should_stop)
-@@ -275,7 +282,8 @@
+@@ -275,7 +285,8 @@
              try:
                  current = journal.current(slot["id"])
                  if current:
@@ -142,7 +145,7 @@
                      radio_first = not radio_job
                      if radio_job:
                          if engine:
-@@ -283,20 +291,31 @@
+@@ -283,20 +294,32 @@
                          radio_worker.run_attempt(api, journal, current, root, ffmpeg, shutdown,
                                                   lambda: api.post("/heartbeat", {"slots":report_slots(root,slots), "leases":[]}))
                      else:
@@ -159,7 +162,8 @@
 +                    if isinstance(engine, dr_video.DumbRunnerVideoEngine):
 +                        # Re-probe on idle heartbeats so warming up or restarting
 +                        # the runner changes future claims, never active leases.
-+                        ready = which(ffmpeg) and importlib.util.find_spec("PIL") and dr_client.ready("video")
++                        ready = (DR_VIDEO_PROFILE_QUALIFIED and which(ffmpeg)
++                                 and importlib.util.find_spec("PIL") and dr_client.ready("video"))
 +                        slot["profiles"] = [dr_video.PROFILE] if ready else []
                      status = api.post("/heartbeat", {"slots": report_slots(root, slots), "leases": []})
                      paused = status["paused"] or (root / "paused").is_file()
@@ -176,7 +180,7 @@
                          lease = api.post(
                              "/claim", {"slotId": slot["id"], "waitSeconds": 0 if once else 20}, timeout=30
                          )
-@@ -307,6 +326,9 @@
+@@ -307,6 +330,9 @@
                      else:
                          shutdown.wait(5 if paused else 2)
                  delay = 1
@@ -186,7 +190,7 @@
              except RequestFailed as error:
                  if once or error.status in (400, 401, 403, 404):
                      raise
-@@ -323,6 +345,17 @@
+@@ -323,6 +349,17 @@
      if not identifier(device["id"]):
          raise ValueError("Invalid device identity")
      shutdown = Event()
@@ -241,7 +245,7 @@
          "gpuError": gpu_error,
          "mediaTools": media_tools,
          "subtitles": {"koreanFontFamilies": sorted(set((fonts or "").splitlines())), "fontError": font_error,
-@@ -239,10 +244,14 @@
+@@ -239,10 +244,16 @@
                  print(path)
                  return 0 if passed else 2
              if args.command == "profiles":
@@ -253,7 +257,9 @@
 +                }]
 +                if runner.dr_client.enabled("video"):
 +                    profiles.append({**profiles[1], **runner.dr_video.PROFILE, "precision": "fp32",
-+                                     "ready": runner.dr_client.ready("video")})
++                                     "qualified": runner.DR_VIDEO_PROFILE_QUALIFIED,
++                                     "ready": runner.DR_VIDEO_PROFILE_QUALIFIED
++                                              and runner.dr_client.ready("video")})
 +                print(json.dumps(profiles, indent=2))
                  return 0
              if args.command == "prepare":

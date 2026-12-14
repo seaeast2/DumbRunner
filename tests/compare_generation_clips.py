@@ -147,6 +147,17 @@ def measurements(row):
     return data
 
 
+def repeat_statistics(results):
+    repeated = [row["metrics"] for row in results if row["stage"] == "repeat"]
+    summary = {}
+    for key in METRICS:
+        if repeated and all(key in item for item in repeated):
+            values = [item[key] for item in repeated]
+            summary[key] = dict(median=median(values), minimum=min(values), maximum=max(values))
+    return dict(repeats=len(repeated), repeat_summary=summary,
+                distinct_mp4s=len({row["mp4_sha256"] for row in results}))
+
+
 def summarize(folder, report, args, clips, reference):
     results = []
     for i, row in enumerate(report["cases"]):
@@ -165,19 +176,15 @@ def summarize(folder, report, args, clips, reference):
         results.append(dict(stage=row["stage"], mp4_sha256=sha, metrics=measurements(row),
                             verification_hit=meta["metrics"].get("verification", {}).get("hit"),
                             blank_cache_hit=meta.get("umt5", {}).get("blank_cache_hit"),
+                            effective_path=meta.get("sky_cuda", {}).get("effective_path"),
+                            kv_blocks=meta.get("sky_cuda", {}).get("kv_blocks"),
                             device_samples=row.get("device_samples")))
-    repeated = [row["metrics"] for row in results if row["stage"] == "repeat"]
-    summary = {}
-    for key in METRICS:
-        if repeated and all(key in item for item in repeated):
-            values = [item[key] for item in repeated]
-            summary[key] = dict(median=median(values), minimum=min(values), maximum=max(values))
     first = report["cases"][0]["result"]
     return dict(executable=report["executable"], report_sha256=digest(folder / "report.json"),
                 request_sha256=report["cases"][0]["input"], devices=report.get("devices"),
                 checkout=report.get("environment", {}).get("checkout"), sky_cuda=first.get("sky_cuda"),
                 joined=first.get("umt5", {}).get("joined"),
-                runs=results, repeats=len(repeated), repeat_summary=summary), reference
+                runs=results, **repeat_statistics(results)), reference
 
 
 def compare(args):
@@ -215,6 +222,25 @@ def markdown(report):
     for k in METRICS:
         if k in first or k in second:
             lines.append(f"| {k} | {fmt(first, k)} | {fmt(second, k)} | {repeat(a, k)} | {repeat(b, k)} |")
+    hit = {True: "hit", False: "miss", None: "-"}
+    for name, run in (("Baseline", a), ("Candidate", b)):
+        if not run["repeats"]:
+            continue
+        hashes = run["distinct_mp4s"]
+        consistency = "All MP4 hashes matched." if hashes == 1 else f"Found {hashes} distinct MP4 hashes."
+        lines += ["", f"### {name} requests", "", consistency,
+                  "GPU samples include other processes on the same device.", "",
+                  "| Request | Stage | Server s | Wall s | Path | KV blocks | Model verification | Blank text | Device peak MiB | MP4 vs first |",
+                  "|---:|---|---:|---:|---|---:|---|---|---:|---|"]
+        for index, row in enumerate(run["runs"], 1):
+            m = row["metrics"]
+            samples = (row["device_samples"] or {}).values()
+            peak = next(iter(samples))["peak_mib"] if len(samples) == 1 else "-"
+            equal = "same" if row["mp4_sha256"] == run["runs"][0]["mp4_sha256"] else "different"
+            kv = row["kv_blocks"] if row["kv_blocks"] is not None else "-"
+            lines.append(f"| {index} | {row['stage']} | {m['total_ms']/1000:.3f} | {m['wall_s']:.3f} | "
+                         f"{row['effective_path'] or '-'} | {kv} | {hit[row['verification_hit']]} | "
+                         f"{hit[row['blank_cache_hit']]} | {peak} | {equal} |")
     lines += ["", "| First clip | Frames | Range | Adjacent identical pairs | RGB MAE vs baseline | Max error |",
               "|---|---:|---|---:|---:|---:|"]
     for name, run in (("Baseline", a), ("Candidate", b)):

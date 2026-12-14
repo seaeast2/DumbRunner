@@ -63,16 +63,27 @@ def main():
                                     "modelRevision": dr_client.MODELS["speech"][1]}
 
         video = {"DR_VIDEO_PROVIDER": "dumbrunner"}
-        assert run(video)["profiles"] == [dr_video.PROFILE]
-        assert [path for path, _ in calls] == ["/heartbeat", "/claim"]
+        # A successful local job must not advertise the whole FP32 profile.
+        for ids in ((), (GPU,)):
+            assert run(video, ids)["profiles"] == []
+            assert [path for path, _ in calls] == ["/heartbeat"]
+        assert run({**radio, "DR_RADIO_ONLY": "0"})["profiles"] == []
+        assert [path for path, _ in calls] == ["/heartbeat", "/radio/claim"]
         with patch.dict(os.environ, video, clear=True), patch.object(sys, "argv", ["worker", "profiles"]):
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
                 assert cli.main() == 0
             profile = json.loads(output.getvalue())[-1]
             assert profile["id"] == dr_video.PROFILE["id"] and profile["precision"] == "fp32"
+            assert profile["qualified"] is False and profile["ready"] is False
 
-        ready.clear()
+        # Exercise the existing claim path only in the offline simulation.
+        with patch.object(runner, "DR_VIDEO_PROFILE_QUALIFIED", True):
+            assert run(video)["profiles"] == [dr_video.PROFILE]
+            assert [path for path, _ in calls] == ["/heartbeat", "/claim"]
+            ready.clear()
+            assert run(video)["profiles"] == [] and len(calls) == 1
+
         assert run(video)["profiles"] == [] and len(calls) == 1
         assert run(radio)["profiles"] == [] and len(calls) == 1
         assert run({})["profiles"] == [runner.FIXTURE_PROFILE]

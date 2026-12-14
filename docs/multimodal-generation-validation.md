@@ -249,6 +249,7 @@ python tests/verify_generation_demo.py --worker $src --wav build/line/00-00.wav 
 
 - `DR_GENERATION_URL` 기본값은 `http://127.0.0.1:1234`다. Worker가 실행되는 호스트의 루프백 주소만 사용한다.
 - `DR_SPEECH_PROVIDER`, `DR_IMAGE_PROVIDER`, `DR_VIDEO_PROVIDER`를 기능별로 `dumbrunner`로 설정한 경우에만 해당 제공자를 쓴다. 기존 경로로 복구할 때는 해당 변수를 제거한다. 등록한 음성은 Sohee 하나이며 배경에는 기존 한글 글꼴과 Pillow가 필요하다.
+- [4차 검증 결과](multimodal-generation-optimization-validation.md#신규-영상-작업-등록-보류)에 따라 현재 Worker 패치는 FP32 신규 영상 작업의 자동 등록을 보류한다. 영상 제공자를 선택해도 로컬 시험과 기존 작업 복구만 가능하다.
 - `RADIO_WORKER_ENABLED=1`과 `DR_RADIO_ONLY=1`을 함께 설정하면 영상 프로필 없이 라디오 작업만 요청한다. GPU UUID는 최대 한 개를 지정하고, 생략 시 로컬 `dumbrunner` 슬롯을 쓴다. 영상은 `skyreels-v2-i2v-540p-fp32` 버전 1 전용 프로필을 쓴다. 기존 BF16 프로필로 FP32 결과를 보고하지 않는다. 음성은 `speechProvider=dumbrunner`와 지정 모델 리비전 및 Sohee 화자를 확인한다. 음성·영상 전환에는 공유 패키지와 백엔드용 `profile.patch`도 적용하고 검증해야 한다.
 - 전송이 끊겼을 때는 작업 폴더의 `*.dr.json`에 기록된 제공자, 입력 해시, 작업 ID와 원본 해시를 우선 확인한다. 일시적인 조회·다운로드 실패나 Worker 종료 때는 기존 ID와 기한을 유지한다. 사용자가 작업을 취소하면 서버에도 취소를 요청한다. 완료된 로컬 결과는 검증 후 재사용한다. 서버가 404를 반환하고 원본이 없으면 이전 ID를 남기고 한 번만 다시 등록한다. 제출 응답 자체가 유실되어 ID가 없을 때는 중복 제출을 피하도록 중단하고 기록을 남긴다.
 - 운영 `RADIO_COMFY_CHECKPOINT`의 파일명과 해시, ComfyUI 버전은 확인되지 않았다. 개발용 SD 1.5 결과는 운영 체크포인트와의 동등성 근거로 쓰지 않는다.
