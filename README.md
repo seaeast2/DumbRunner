@@ -2,6 +2,8 @@
 
 Windows x64용 C++20 로컬 추론 러너입니다. 기본 빌드는 GGUF 텍스트 생성과 컴파일러 실험을 지원합니다. 멀티모달 빌드는 Whisper 음성 인식, Qwen3.5 이미지·영상 분석, 로컬 HTTP 서버를 추가합니다. CPU에서는 스칼라 C++ 또는 AVX2를, GTX 1070에서는 CUDA를 사용합니다.
 
+[아키텍처 안내](docs/dumrunner-architecture-guide.md)에서 모델 상주와 요청 처리 흐름을 살펴볼 수 있습니다. Linux 지원은 [Ubuntu·Linux 이식 개발 계획](docs/linux-porting-plan.md)에 정리한 설계 단계입니다.
+
 ## 백그라운드 모델 연결
 
 `serve`를 로컬 백그라운드 프로세스로 실행한 뒤 다른 프로그램에서 `POST /dr/v1/pipelines`를 호출합니다. 실행 순서를 직접 지정하거나 내부 LLM에 목표를 전달할 수 있습니다. [모델 상주 설정, 자동 구성, 결과 전달 예시](docs/pipelines.md)를 참고하세요.
