@@ -212,6 +212,37 @@ def exercise(exe, root):
                 assert data[4:8] == b"ftyp"
             c.request("DELETE", VIDEOS+"/"+job)
 
+        pipelines = "/dr/v1/pipelines"
+        first = dict(id="still", kind="image", fields=image)
+        last = dict(id="clip", kind="video", file="still", fields=video)
+        for bad in ([last, first], [first, first], [first, dict(last, file="/etc/file")],
+                    [first, dict(last, fields=dict(video, prompt={"$from": "still"}))]):
+            c.request("POST", pipelines, 400, dict(steps=bad))
+        for uploaded in (False, True):
+            if uploaded:
+                body = dict(steps=[dict(last, file="$upload")])
+                ticket = c.upload(pipelines, png, {"pipeline": json.dumps(body)})
+            else:
+                ticket = c.request("POST", pipelines, 202, dict(steps=[first, last]))
+            path = pipelines + "/" + ticket["id"]
+            response = c.poll(path, "succeeded")
+            assert response["step"] == (1 if uploaded else 2)
+            assert response["result"]["input_sha256"] == hashlib.sha256(png).hexdigest()
+            assert binary(c, path+"/content", "video/mp4")[4:8] == b"ftyp"
+            c.request("GET", JOBS+"/"+ticket["id"], 404)
+            c.request("DELETE", path)
+            c.request("GET", path, 404)
+
+        # The pipeline owns only its own intermediate artifacts. A failed
+        # second stage must not expose the first result through /content.
+        failed = c.request("POST", pipelines, 202, dict(steps=[
+            first, dict(last, fields=dict(video, model="missing"))]))
+        path = pipelines+"/"+failed["id"]
+        error = c.poll(path, "failed")
+        assert error["step"] == 2 and error["error"]["code"] == "model_not_found"
+        c.request("GET", path+"/content", 409)
+        c.request("DELETE", path)
+
         def ready():
             return {m["kind"] for m in c.request("GET", "/v1/models")["data"]
                     if m["ready"] and m["sha256_verified"] and m["execution_verified"]}

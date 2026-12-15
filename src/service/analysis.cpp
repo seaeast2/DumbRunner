@@ -23,16 +23,6 @@ using evidence::Source;
 using evidence::synthesize;
 using evidence::insufficient;
 
-VerifiedFiles prepare(const Config& config,const Entry& e,uint64_t required,const Check& check) {
-    MEMORYSTATUSEX info{sizeof(info)};
-    if(!GlobalMemoryStatusEx(&info) || info.ullAvailPhys<required)
-        throw Error(503,"insufficient_ram","insufficient host memory, required bytes "+std::to_string(required));
-    auto verified=verify_file(e,check);
-    using D=tensor::Device;
-    auto d=e.backend=="auto"?D::Auto:e.backend=="cuda"?D::Cuda:e.backend=="scalar"?D::Scalar:D::Cpu;
-    tensor::configure(d,config.threads,size_t(config.reserve_mib)<<20);
-    return verified;
-}
 Json counters() {
     auto c=tensor::counters();
     return {{"cpu_linear",c.cpu_linear},{"gpu_linear",c.gpu_linear},{"peak_workspace",c.peak_workspace},
@@ -173,6 +163,24 @@ std::pair<std::string,std::string> voice_prompt(const std::string& question) {
 Json Engine::analyze(const Input& in,Progress& progress) {
     auto started=Clock::now();
     Check check=[&]{progress.check();};
+    // A local shared owner keeps the encoder live while the language session
+    // loads, even when max_resident_models is one.
+    auto prepare=[&]<class T>(const Entry& e,uint64_t required) {
+        MEMORYSTATUSEX host{sizeof(host)};
+        while(!GlobalMemoryStatusEx(&host) || host.ullAvailPhys<required) {
+            if(!evict()) throw Error(503,"insufficient_ram","insufficient host memory, required bytes "+std::to_string(required));
+        }
+        using D=tensor::Device;
+        auto d=e.backend=="auto"?D::Auto:e.backend=="cuda"?D::Cuda:e.backend=="scalar"?D::Scalar:D::Cpu;
+        tensor::configure(d,config.threads,size_t(config.reserve_mib)<<20);
+        auto model=std::static_pointer_cast<T>(find(e));
+        if(!model) {
+            const auto verified=verify_file(e,check);
+            model=std::make_shared<T>(e.path);
+            remember(e,model,0);
+        }
+        return model;
+    };
     if(in.file.empty()) throw Error(400,"missing_file","empty upload");
     auto& fields=in.fields;
     bool stt=in.kind==Input::Transcribe;
@@ -201,17 +209,10 @@ Json Engine::analyze(const Input& in,Progress& progress) {
         progress.stage="transcribe";
         auto t=Clock::now();
         auto& entry=config.get("speech");
-        // CPU transcription does not need the language model's VRAM.
-        // Keep it warm only when it is going to be used by this analysis.
-        MEMORYSTATUSEX host{sizeof(host)};
-        if(stt || (entry.backend!="cpu" && entry.backend!="scalar") ||
-           !GlobalMemoryStatusEx(&host) || host.ullAvailPhys<(2ull<<30) ||
-           !config.models.contains("text") || resident.load()!=&config.get("text")) unload();
-        const auto verified=prepare(config,entry,512ull<<20,check);
-        whisper::Recognizer recognizer(entry.path);
+        auto recognizer=prepare.operator()<whisper::Recognizer>(entry,512ull<<20);
         metrics["speech_load_ms"]=elapsed(t);
         t=Clock::now();
-        segments=recognizer.transcribe(audio.pcm,language,check);
+        segments=recognizer->transcribe(audio.pcm,language,check);
         int64_t last=0;
         for(auto& s:segments) {
             s.start_ms+=audio.audio_start_ms;
@@ -292,10 +293,8 @@ Json Engine::analyze(const Input& in,Progress& progress) {
         reliable=reliable && video.reliable_timing;
         result["duration_ms"]=std::max(audio.duration_ms,video.duration_ms);
         auto& entry=config.get("vision");
-        if(resident.load()!=&config.get("text")) unload();
         t=Clock::now();
-        const auto verified=prepare(config,entry,1024ull<<20,check);
-        vision::Encoder encoder(entry.path);
+        auto encoder=prepare.operator()<vision::Encoder>(entry,1024ull<<20);
         stats["vision_load_ms"]=elapsed(t);
         auto& lm=load("text",check);
         if(lm.model.arch!="qwen35" || lm.model.width!=1024)
@@ -329,7 +328,7 @@ Json Engine::analyze(const Input& in,Progress& progress) {
             std::string observation;
             if(last_width==frame.width && frame.rgb==last_frame) observation=observations.back().text;
             else {
-                auto features=encoder.encode(frame.rgb,frame.width,frame.height,entry.max_pixels,check);
+                auto features=encoder->encode(frame.rgb,frame.width,frame.height,entry.max_pixels,check);
                 if(features.width!=lm.model.width) throw Error(422,"model_mismatch","unexpected projection width");
                 auto answer=lm.complete(visual_prompt,{},0,audio.is_image?128:64,42,check,
                                         {0,features.rows,features.cols,features.values});

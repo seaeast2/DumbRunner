@@ -121,8 +121,9 @@ std::set<std::string> shard_names(const Entry& entry,const Check& poll) {
     }
     return names;
 }
-Settings settings_for(const Model& m,const Entry& entry,const Config& config) {
+Settings settings_for(const Model& m,const Entry& entry,const Config& config,uint64_t budget) {
     Settings s;
+    s.gpu_budget=budget;
     s.threads=config.threads;
     s.ctx=std::min(m.context,entry.context);
     s.reserve=size_t(config.reserve_mib)<<20;
@@ -134,7 +135,7 @@ Settings settings_for(const Model& m,const Entry& entry,const Config& config) {
 }
 void Progress::check() const {
     if(cancel) throw Error(409,"cancelled","request cancelled");
-    if(Clock::now()>=deadline) throw Error(504,"deadline_exceeded","request timed out");
+    if(Clock::now()>=std::min(deadline,step_deadline)) throw Error(504,"deadline_exceeded","request timed out");
 }
 int number(const Json& j,const char* key,int fallback,int lo,int hi) {
     if(!j.contains(key)) return fallback;
@@ -179,17 +180,19 @@ Config::Config(const std::filesystem::path& path) {
     std::ifstream file(path,std::ios::binary);
     if(!file) invalid("could not open --config");
     const auto j=Json::parse(file);
-    only_keys(j,{"text","speech","vision","radio","threads","reserve_mib","max_waiting",
+    only_keys(j,{"text","speech","vision","radio","languages","threads","reserve_mib","max_waiting",
+                 "max_resident_models","resident_vram_mib",
                  "result_ttl_seconds","analysis_timeout_seconds","generators"});
     threads=number(j,"threads",4,1,64);
     reserve_mib=number(j,"reserve_mib",512,0,1048576);
+    max_resident=number(j,"max_resident_models",4,1,64);
+    auto limit=number(j,"resident_vram_mib",0,0,1048576);
+    resident_budget=limit?uint64_t(limit)<<20:UINT64_MAX;
     max_waiting=number(j,"max_waiting",4,1,16);
     ttl=number(j,"result_ttl_seconds",600,1,86400);
     timeout=number(j,"analysis_timeout_seconds",1800,1,86400);
     std::set<std::string> names;
-    for(std::string role:{"text","speech","vision","radio"}) {
-        if(!j.contains(role)) continue;
-        const auto& item=j.at(role);
+    auto add=[&](const std::string& role,const Json& item) {
         only_keys(item,{"id","path","sha256","shard_sha256","backend","revision","context","max_pixels"});
         auto& e=models[role];
         e.id=string_field(item,"id");
@@ -212,6 +215,13 @@ Config::Config(const std::filesystem::path& path) {
         e.path=(std::filesystem::absolute(path).parent_path()/std::filesystem::path(std::u8string(p.begin(),p.end()))).lexically_normal();
         e.context=number(item,"context",8192,128,262144);
         e.max_pixels=number(item,"max_pixels",65536,1024,1048576);
+    };
+    for(std::string role:{"text","speech","vision","radio"})
+        if(j.contains(role)) add(role,j.at(role));
+    if(j.contains("languages")) {
+        const auto& more=j.at("languages");
+        if(!more.is_array()) invalid("expected languages array");
+        for(auto& item:more) add("language/"+string_field(item,"id"),item);
     }
 #ifdef DR_GENERATION
     if(j.contains("generators")) register_generators(*this,j.at("generators"),path,names);
@@ -227,8 +237,8 @@ const Entry& Config::get(const std::string& role) const {
     if(it==models.end()) throw Error(503,"model_unavailable","missing registration for "+role);
     return it->second;
 }
-Language::Language(const Entry& entry,const Config& config)
-    :model(ModelIndex(entry.path)),tokenizer(model.index),settings(settings_for(model,entry,config)),session(model,settings) {}
+Language::Language(const Entry& entry,const Config& config,uint64_t budget)
+    :model(ModelIndex(entry.path)),tokenizer(model.index),settings(settings_for(model,entry,config,budget)),session(model,settings) {}
 
 size_t Language::length(const std::string& prompt,const std::string& system) const {
     return tokenizer.chat(prompt,system).size();
@@ -321,6 +331,10 @@ Json Language::complete(const std::string& prompt,const std::string& system,floa
         };
         options.stop=[&](int){return action.complete;};
     }
+    if(chat.accept) {
+        options.accept=[&](int id){ return !tokenizer.is_eog(id) && chat.accept(tokenizer.piece(id)); };
+        options.stop=[&](int){ return chat.complete(); };
+    }
     std::string pending;
     if(chat.emit) options.emit=[&](int id,bool,const std::vector<float>&){
         pending+=tokenizer.piece(id);
@@ -361,26 +375,35 @@ std::string Language::ask(const std::string& prompt,const Check& check,int limit
     return result.at("text").get<std::string>();
 }
 Json Engine::models() const {
-    Json data=Json::array();
+    Json data=Json::array(),memory;
+    decltype(published) snapshot;
+    {
+        std::lock_guard lock(status_mutex);
+        snapshot=published;
+        memory={{"max_resident_models",config.max_resident},{"resident_gpu_bytes",pool_bytes},
+                {"resident_vram_mib",config.resident_budget==UINT64_MAX?0:config.resident_budget>>20},
+                {"reserve_mib",config.reserve_mib},{"evictions",evictions}};
+    }
     for(const auto& [role,e]:config.models) {
 #ifndef DR_MEDIA
         if(role=="speech" || role=="vision") continue;
 #endif
-        data.push_back({{"id",e.id},{"object","model"},{"owned_by","local"},{"role",role},
-                        {"ready",e.ready()},{"resident",resident.load()==&e},{"backend",e.backend},
+        data.push_back({{"id",e.id},{"object","model"},{"owned_by","local"},{"role",role.starts_with("language/")?"text":role},
+                        {"ready",e.ready()},{"resident",snapshot.contains(&e)},
+                        {"resident_gpu_bytes",snapshot.contains(&e)?snapshot.at(&e):0},{"backend",e.backend},
                         {"sha256",e.hash},{"revision",e.revision},{"context",e.context},
-                        {"sha256_verified",resident.load()==&e}});
+                        {"sha256_verified",snapshot.contains(&e)}});
     }
 #ifdef DR_GENERATION
     for(const auto& [id,g]:config.generators) data.push_back(g->describe());
 #endif
-    return {{"object","list"},{"data",data}};
+    return {{"object","list"},{"data",data},{"memory",memory}};
 }
 Json Engine::capabilities() const {
     Json entries=Json::array();
     for(const auto& [role,e]:config.models) {
-        if(role!="text" && role!="radio") continue;
-        const bool text=role=="text";
+        if(role=="speech" || role=="vision") continue;
+        const bool text=role!="radio";
         entries.push_back({{"id",e.id},{"max_context",e.context},{"stream_text",text},
             {"stream_format","dr_ndjson_v1"},{"structured_output",text?"agent_action_v1":"json_object"},
             {"multi_message",text},{"native_tools",text},{"tool_format","agent_tool_v1"},
@@ -388,26 +411,77 @@ Json Engine::capabilities() const {
     }
     return {{"version",1},{"models",entries}};
 }
-void Engine::unload(){ resident=nullptr; current.reset(); }
+std::shared_ptr<void> Engine::find(const Entry& entry) {
+    for(auto it=slots.begin();it!=slots.end();++it) {
+        if(it->entry!=&entry) continue;
+        slots.splice(slots.end(),slots,it);
+        return it->model;
+    }
+    return {};
+}
+void Engine::discard(const Entry& entry) {
+    for(auto it=slots.begin();it!=slots.end();++it) {
+        if(it->entry!=&entry) continue;
+        {
+            std::lock_guard lock(status_mutex);
+            published.erase(&entry);
+            pool_bytes-=it->gpu;
+            ++evictions;
+        }
+        slots.erase(it);
+        break;
+    }
+}
+bool Engine::evict(bool gpu_only) {
+    for(const auto& slot:slots) {
+        if(gpu_only && !slot.gpu) continue;
+        discard(*slot.entry);
+        return true;
+    }
+    return false;
+}
+void Engine::remember(const Entry& entry,std::shared_ptr<void> model,uint64_t bytes) {
+    while(slots.size()>=config.max_resident) evict();
+    slots.push_back({&entry,std::move(model),bytes});
+    std::lock_guard lock(status_mutex);
+    published.emplace(&entry,bytes);
+    pool_bytes+=bytes;
+}
+void Engine::unload() {
+    while(evict()) {}
+}
 void Engine::preload(const std::string& alias) {
     for(const auto& [role,entry]:config.models)
-        if((role=="text" || role=="radio") && entry.id==alias) {
+        if(role!="speech" && role!="vision" && entry.id==alias) {
             load(role,{});
             return;
         }
-    throw Error(404,"model_not_found","expected a registered text or radio alias for preload");
+    throw Error(404,"model_not_found","expected a registered language model for preload");
 }
 Language& Engine::load(const std::string& role,const Check& check) {
     auto& entry=config.get(role);
-    if(resident.load()!=&entry) {
+    auto model=std::static_pointer_cast<Language>(find(entry));
+    if(!model) {
         auto started=Clock::now();
-        unload();
         const auto verified=verify_file(entry,check);
-        current=std::make_unique<Language>(entry,config);
-        resident=&entry;
+        while(slots.size()>=config.max_resident) evict();
+        for(;;) {
+            if(check) check();
+            try {
+                model=std::make_shared<Language>(entry,config,config.resident_budget-pool_bytes);
+                break;
+            } catch(const DeviceOOM&) {
+                if(!evict(true)) throw;
+            } catch(const BudgetExceeded&) {
+                if(!evict()) throw;
+            }
+        }
+        remember(entry,model,model->session.stats().resident);
         text_load_ms+=elapsed(started);
     }
-    return *current;
+    active=&entry;
+    device_at_load=model->session.stats().peak_gpu;
+    return *model;
 }
 Json Engine::chat(const Json& f,const Check& check,const TextSink& emit) {
     only_keys(f,{"model","messages","temperature","max_tokens","max_completion_tokens","stream","seed","response_format","tools","dr_session"});
@@ -415,7 +489,7 @@ Json Engine::chat(const Json& f,const Check& check,const TextSink& emit) {
     auto alias=string_field(f,"model");
     std::string role;
     for(auto& [key,entry]:config.models)
-        if((key=="text" || key=="radio") && entry.id==alias) role=key;
+        if(key!="vision" && key!="speech" && entry.id==alias) role=key;
     if(role.empty()) throw Error(404,"model_not_found","unregistered chat model");
     if(!f.contains("messages") || !f["messages"].is_array()) invalid("missing messages");
     auto& messages=f["messages"];
@@ -428,7 +502,7 @@ Json Engine::chat(const Json& f,const Check& check,const TextSink& emit) {
         const auto r=string_field(msg,"role"),s=string_field(msg,"content");
         if(i+1==messages.size() && r=="user") prompt=s;
         else if(i==0 && r=="system") system=s;
-        else if(role=="text" && r==(history.size()%2==0?"user":"assistant")) history.push_back(msg);
+        else if(role!="radio" && r==(history.size()%2==0?"user":"assistant")) history.push_back(msg);
         else invalid("unsupported role or history");
     }
     if(history.size()%2 || prompt.empty()) invalid("invalid history or missing final user");
@@ -442,17 +516,17 @@ Json Engine::chat(const Json& f,const Check& check,const TextSink& emit) {
     if(!(temp>=0 && temp<=2)) invalid("invalid temperature");
     bool structured=role=="radio";
     ChatOptions options;
-    if(emit && (role!="text" || f.contains("response_format") || f.contains("tools"))) invalid("plain text streaming only");
+    if(emit && (role=="radio" || f.contains("response_format") || f.contains("tools"))) invalid("plain text streaming only");
     options.emit=emit;
     if(f.contains("dr_session")) {
         options.scope=string_field(f,"dr_session");
-        if(role!="text" || config.get(role).backend!="cpu" || options.scope.empty() || options.scope.size()>192 ||
+        if(role=="radio" || config.get(role).backend!="cpu" || options.scope.empty() || options.scope.size()>192 ||
            options.scope.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")!=std::string::npos)
             invalid("invalid prefix cache scope");
     }
     if(f.contains("response_format")) {
         const auto& format=f["response_format"];
-        if(role=="text" && format.contains("type") && format.at("type")=="agent_action_v1") {
+        if(role!="radio" && format.contains("type") && format.at("type")=="agent_action_v1") {
             only_keys(format,{"type","names"});
             if(!format.contains("names") || !format.at("names").is_array() || format.at("names").empty() ||
                format.at("names").size()>128) invalid("expected action names");
@@ -532,11 +606,17 @@ Json Engine::execute(const Input& request,Progress& progress,[[maybe_unused]] Ou
     progress.check();
     const auto start=Clock::now();
     text_load_ms=0;
+    active=nullptr;
+    device_at_load=0;
     try {
         Json result;
 #ifdef DR_GENERATION
         if(!request.generates()) clear_generation_context();
 #endif
+        if(request.kind==Input::Pipeline) {
+            progress.stage="planning";
+            return infer_plan(request,progress);
+        }
         if(request.kind==Input::Chat) {
             progress.stage="chat";
             result=chat(request.fields,[&]{progress.check();},progress.emit);
@@ -544,13 +624,34 @@ Json Engine::execute(const Input& request,Progress& progress,[[maybe_unused]] Ou
 #ifdef DR_GENERATION
         else if(request.generates()) {
             if(!output) invalid("missing generation destination");
-            unload();
-            result=synthesize(config,request,progress,*output);
+            for(;;) {
+                progress.check();
+                try {
+                    result=synthesize(config,request,progress,*output);
+                    break;
+                } catch(const Error& e) {
+                    if(e.code=="insufficient_vram" && evict(true)) continue;
+                    if(e.code=="insufficient_ram" && evict()) continue;
+                    throw;
+                } catch(const BudgetExceeded&) {
+                    if(!evict(true)) throw;
+                }
+            }
         }
 #endif
         else {
 #ifdef DR_MEDIA
-            result=analyze(request,progress);
+            for(;;) {
+                try {
+                    result=analyze(request,progress);
+                    break;
+                } catch(const BudgetExceeded&) {
+                    if(!evict(true)) throw;
+                    active=nullptr;
+                    device_at_load=0;
+                    progress.check();
+                }
+            }
 #else
             throw Error(501,"media_disabled","rebuild with DR_MEDIA");
 #endif
@@ -568,24 +669,23 @@ Json Engine::execute(const Input& request,Progress& progress,[[maybe_unused]] Ou
                 metrics["working_set_bytes"]=ram.WorkingSetSize;
                 metrics["process_peak_ram_bytes"]=ram.PeakWorkingSetSize;
             }
-            const auto pool=current?current->session.stats().resident:0;
-            // Speech runs with the LLM unloaded. Vision scratch overlaps its pool.
+            metrics["resident_gpu_bytes"]=pool_bytes;
             auto scratch=[&](const char* name)->uint64_t {
                 return metrics.contains(name)?metrics.at(name).value("peak_workspace",uint64_t(0)):0;
             };
-            if(!request.generates()) metrics["peak_gpu_allocated_bytes"]=std::max(scratch("speech"),pool+scratch("vision"));
-            if(current) metrics["gpu_used_at_model_load_bytes"]=current->session.stats().peak_gpu;
+            if(!request.generates()) metrics["peak_gpu_allocated_bytes"]=pool_bytes+std::max(scratch("speech"),scratch("vision"));
+            if(active) metrics["gpu_used_at_model_load_bytes"]=device_at_load;
         }
         return result;
     } catch(const Error& e) {
-        if(e.status!=400 && e.status!=404) unload();
+        if(active && e.status!=400 && e.status!=404 && e.code!="invalid_plan") discard(*active);
         throw;
 #ifdef DR_GENERATION
     } catch(const media::WriteError&) {
         throw Error(507,"storage_error","cannot store generated output");
 #endif
     } catch(const BudgetExceeded& e) {
-        unload();
+        if(active) discard(*active);
         throw Error(503,"out_of_memory",e.what());
 #ifdef DR_MEDIA
     } catch(const media::LimitExceeded&) {
@@ -594,10 +694,10 @@ Json Engine::execute(const Input& request,Progress& progress,[[maybe_unused]] Ou
         throw Error(415,"unsupported_media","unsupported or damaged media");
 #endif
     } catch(const std::invalid_argument& e) {
-        unload();
+        if(active) discard(*active);
         throw Error(400,"invalid_request",e.what());
     } catch(...) {
-        unload();
+        if(active) discard(*active);
         progress.check();
         throw;
     }

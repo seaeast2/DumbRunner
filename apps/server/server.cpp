@@ -199,7 +199,13 @@ class Queue {
             int status = 200;
             Json result;
             try {
-                result = engine.execute(j.input, j.progress, j.output.get());
+                if(j.kind==Input::Pipeline) {
+                    std::filesystem::path directory;
+#ifdef DR_GENERATION
+                    directory=storage.dir;
+#endif
+                    result=run_pipeline(engine,j.input,j.progress,directory,j.output);
+                } else result = engine.execute(j.input, j.progress, j.output.get());
                 j.progress.check();
             } catch (const Error& e) {
                 status = e.status;
@@ -296,6 +302,10 @@ public:
             }
             j->progress.queued = Clock::now();
             auto timeout = std::chrono::milliseconds(engine.config.timeout*1000LL);
+            if(j->kind==Input::Pipeline) {
+                validate_pipeline(j->input);
+                timeout=std::chrono::milliseconds(number(j->input.fields,"timeout_ms",engine.config.timeout*1000,1,86400000));
+            }
 #ifdef DR_GENERATION
             if (j->input.generates()) {
                 auto& fields=j->input.fields;
@@ -397,19 +407,24 @@ public:
             });
     }
 
+    enum class Route { Analysis, Pipeline, Generation, Video };
     void inspect(const std::string& id, bool remove, Response& res,
-                 bool generated=false,bool video_only=false,[[maybe_unused]] bool content=false) {
+                 Route route=Route::Analysis,[[maybe_unused]] bool content=false) {
         std::unique_lock lock(mutex);
         sweep();
         const auto it = jobs.find(id);
-        if (it == jobs.end() || generated!=(it->second->kind!=Input::Analyze) ||
-            (video_only && it->second->kind!=Input::Video))
+        const bool pipeline=route==Route::Pipeline;
+        const bool generated=route==Route::Generation || route==Route::Video;
+        if (it == jobs.end() || pipeline!=(it->second->kind==Input::Pipeline) ||
+            generated!=(it->second->kind>=Input::Speech) ||
+            (route==Route::Video && it->second->kind!=Input::Video))
             throw Error(404, "not_found", "unknown or expired job");
         auto j = it->second;
 #ifdef DR_GENERATION
         if(content) {
             if(j->status!=200) throw Error(409,"not_ready","generation has no completed content");
             lock.unlock();
+            if(!j->output) throw Error(404,"no_content","text result is in the job response");
             return download(res,j->output);
         }
 #endif
@@ -423,7 +438,8 @@ public:
         const auto progress=j->progress.snapshot();
         Json body = {{"id", id}, {"status", j->state}, {"stage", progress.stage},
                      {"completed", progress.completed}};
-        if(generated) body["total"]=progress.total;
+        if(generated || pipeline) body["total"]=progress.total;
+        if(pipeline) body["step"]=j->progress.step.load();
         if (j->status == 200) body["result"] = j->response;
         else if (j->status) {
             body["error"] = j->response.at("error");
@@ -455,6 +471,19 @@ size_t length(const Request& req, size_t limit) {
     return n;
 }
 
+Json parse_object(const std::string& body) {
+    std::array<std::set<std::string>,18> keys;
+    auto fields = Json::parse(body, [&](int depth, Json::parse_event_t event, Json& value) {
+        if (depth > 16) bad("excessive JSON nesting");
+        if(event==Json::parse_event_t::object_start) keys[depth+1].clear();
+        if(event==Json::parse_event_t::key && !keys[depth].insert(value.get<std::string>()).second)
+            bad("duplicate JSON field");
+        return true;
+    }, false);
+    if (!fields.is_object()) bad("expected JSON object");
+    return fields;
+}
+
 Input chat_input(const Request& req, const ContentReader& reader) {
     const auto size = length(req, chat_limit);
     auto type = req.get_header_value("Content-Type");
@@ -467,15 +496,7 @@ Input chat_input(const Request& req, const ContentReader& reader) {
         body.append(data, n);
         return true;
     })) bad("incomplete JSON body");
-    std::array<std::set<std::string>,18> keys;
-    auto fields = Json::parse(body, [&](int depth, Json::parse_event_t event, Json& value) {
-        if (depth > 16) bad("excessive JSON nesting");
-        if(event==Json::parse_event_t::object_start) keys[depth+1].clear();
-        if(event==Json::parse_event_t::key && !keys[depth].insert(value.get<std::string>()).second)
-            bad("duplicate JSON field");
-        return true;
-    }, false);
-    if (!fields.is_object()) bad("expected JSON object");
+    auto fields=parse_object(body);
     return {Input::Chat, std::move(fields), {}};
 }
 
@@ -515,7 +536,10 @@ Input upload(const Request& req, const ContentReader& reader, Input::Kind kind) 
         return true;
     });
     if (!read || input.file.empty()) bad("invalid multipart or empty file");
-    if (kind == Input::Transcribe) only_keys(input.fields, {"model","language","response_format"});
+    if(kind==Input::Pipeline) {
+        only_keys(input.fields,{"pipeline"});
+        input.fields=parse_object(string_field(input.fields,"pipeline"));
+    } else if (kind == Input::Transcribe) only_keys(input.fields, {"model","language","response_format"});
     else if(kind==Input::Video) {
         for(auto key:{"seed","duration_ms","timeout_ms"}) {
             if(!input.fields.contains(key)) continue;
@@ -585,6 +609,23 @@ void serve(Engine& engine, const std::string& address, int port) {
     });
     server.Get("/v1/models", [&](const Request&, Response& res) { reply(res, 200, engine.models()); });
     server.Get("/dr/v1/capabilities", [&](const Request&,Response& res){reply(res,200,engine.capabilities());});
+    server.Post("/dr/v1/pipelines",[&](const Request& req,Response& res,const ContentReader& reader) {
+        auto j=queue.submit(true,[&] {
+#ifdef DR_MEDIA
+            if(req.is_multipart_form_data()) return upload(req,reader,Input::Pipeline);
+#endif
+            auto input=chat_input(req,reader);
+            input.kind=Input::Pipeline;
+            return input;
+        });
+        reply(res,202,{{"id",j->id},{"status","queued"}});
+    });
+    const std::string pipelines="/dr/v1/pipelines/([0-9a-f]{32})";
+    server.Get(pipelines,[&](const Request& req,Response& res){queue.inspect(req.matches[1],false,res,Queue::Route::Pipeline);});
+    server.Delete(pipelines,[&](const Request& req,Response& res){queue.inspect(req.matches[1],true,res,Queue::Route::Pipeline);});
+#ifdef DR_GENERATION
+    server.Get(pipelines+"/content",[&](const Request& req,Response& res){queue.inspect(req.matches[1],false,res,Queue::Route::Pipeline,true);});
+#endif
     server.Post("/dr/v1/chat/stream", [&](const Request& req, Response& res, const ContentReader& reader){
         queue.stream(queue.submit(false,[&]{return chat_input(req,reader);},true),res);
     });
@@ -617,9 +658,9 @@ void serve(Engine& engine, const std::string& address, int port) {
     for(bool video:{false,true}) {
         std::string route=video?"/v1/videos/":"/dr/v1/generations/";
         route+="([0-9a-f]{32})";
-        server.Get(route,[&,video](const Request& req,Response& res){queue.inspect(req.matches[1],false,res,true,video);});
-        server.Delete(route,[&,video](const Request& req,Response& res){queue.inspect(req.matches[1],true,res,true,video);});
-        server.Get(route+"/content",[&,video](const Request& req,Response& res){queue.inspect(req.matches[1],false,res,true,video,true);});
+        server.Get(route,[&,video](const Request& req,Response& res){queue.inspect(req.matches[1],false,res,video?Queue::Route::Video:Queue::Route::Generation);});
+        server.Delete(route,[&,video](const Request& req,Response& res){queue.inspect(req.matches[1],true,res,video?Queue::Route::Video:Queue::Route::Generation);});
+        server.Get(route+"/content",[&,video](const Request& req,Response& res){queue.inspect(req.matches[1],false,res,video?Queue::Route::Video:Queue::Route::Generation,true);});
     }
 #endif
     server.Post("/v1/chat/completions", [&](const Request& req, Response& res, const ContentReader& reader) {

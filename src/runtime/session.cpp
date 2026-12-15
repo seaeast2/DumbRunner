@@ -24,7 +24,6 @@ namespace {
 using Clock = std::chrono::steady_clock;
 double ms(Clock::time_point t) {return std::chrono::duration<double,std::milli>(Clock::now()-t).count();}
 constexpr size_t MiB=1ull<<20;
-struct DeviceOOM : BudgetExceeded { using BudgetExceeded::BudgetExceeded; };
 #ifdef DR_CUDA
 void check(cudaError_t e) {
     if(e==cudaErrorMemoryAllocation) throw DeviceOOM(cudaGetErrorString(e));
@@ -149,7 +148,7 @@ Plan plan(const Model& m,Settings s) {
     check(cudaMemGetInfo(&p.available,&total));
     // Two staging buffers plus alignment gaps for all weight allocations.
     p.workspace=4*Scratch{}.init(m,s.ctx)+8ull*m.width*s.chunk+4*MiB;
-    auto fits=[&](uint64_t n){ return n<=p.available && p.available-n>=s.reserve; };
+    auto fits=[&](uint64_t n){ return n<=s.gpu_budget && n<=p.available && p.available-n>=s.reserve; };
     p.gpu_weights=m.output->bytes+4ull*m.width;
     p.cpu_weights-=4ull*m.width+(m.output==m.embed ? 0 : m.output->bytes);
     while(p.split && (s.gpu_layers<0 || count-p.split<s.gpu_layers)){
@@ -218,7 +217,8 @@ struct Session::Impl {
     Event started[2],done[2];
 #endif
     Impl(const Model& model,Settings cfg):m(model),s(cfg),p(plan(m,s)),workers(s.threads) {
-        if(!p.fits) throw DeviceOOM("GPU budget exceeded, required bytes including reserve "+
+        if(!p.fits) throw DeviceOOM("GPU budget exceeded, session limit "+std::to_string(s.gpu_budget)+
+                ", required bytes including reserve "+
                 std::to_string(p.gpu_weights+p.gpu_cache+p.workspace+s.reserve)+
                 ", available "+std::to_string(p.available));
         auto start=Clock::now();

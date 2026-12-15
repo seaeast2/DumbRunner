@@ -121,7 +121,7 @@ void usage() {
 )";
 #endif
 #ifdef DR_SERVER
-    std::cout<<"  DumbRunner serve [--config configs/multimodal.json] [--host 127.0.0.1] [--port 1234] [--preload MODEL_ID]\n";
+    std::cout<<"  DumbRunner serve [--config configs/multimodal.json] [--host 127.0.0.1] [--port 1234] [--preload MODEL_ID[,MODEL_ID...]]\n";
 #endif
 #ifdef DR_GENERATION
     std::cout<<R"(  DumbRunner speak --model tts-ko --input TEXT --voice Sohee [--instructions TEXT] --output line.wav
@@ -471,7 +471,15 @@ int run_cli(int argc,wchar_t** argv) {
         service::Engine engine{std::filesystem::path(std::u8string(cfg.begin(),cfg.end()))};
         if(cmd=="serve") {
 #ifdef DR_SERVER
-            if(args.has("--preload")) engine.preload(args.get("--preload"));
+            if(args.has("--preload")) {
+                auto ids=args.get("--preload");
+                for(size_t pos=0;;) {
+                    auto end=ids.find(',',pos);
+                    engine.preload(ids.substr(pos,end-pos));
+                    if(end==std::string::npos) break;
+                    pos=end+1;
+                }
+            }
             service::serve(engine,args.get("--host","127.0.0.1"),args.n("--port",1234));
             return 0;
 #else

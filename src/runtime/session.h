@@ -9,6 +9,7 @@ struct Settings {
     bool half=true, i8=false, strict=false;
     cpu::Mode mode=cpu::Mode::Avx2;
     size_t reserve=512ull<<20;
+    uint64_t gpu_budget=UINT64_MAX; // Per-session cap, separate from device headroom.
 };
 struct Plan {
     int split=0;

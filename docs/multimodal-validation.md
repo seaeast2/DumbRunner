@@ -89,7 +89,7 @@ Invoke-RestMethod $url -Method Delete
 
 | 경로 | 동작 |
 |---|---|
-| `GET /health`, `GET /v1/models` | 서버 준비 상태와 등록 목록을 확인한다. `ready`는 파일 존재 여부이며 실제 로드 시 해시와 구조를 검증한다. `resident`는 상주 언어 세션을 가리킨다. |
+| `GET /health`, `GET /v1/models` | 서버 준비 상태와 등록 목록을 확인한다. `ready`는 파일 존재 여부이며 실제 로드 시 해시와 구조를 검증한다. `resident`는 캐시에 유지 중인 모델을 가리킨다. GPU 상주량은 `resident_gpu_bytes`로 확인한다. |
 | `POST /v1/chat/completions` | 선택적 system 한 건과 user 한 건, 온도 0~2, `seed`, `max_tokens` 또는 `max_completion_tokens`를 지원한다. 스트리밍·도구·이전 대화는 받지 않는다. `response_format`의 `type`이 `json_object`이면 정상 종료한 출력이 JSON 객체인지 확인한다. `finish_reason=length`이면 잘린 결과다. |
 | `POST /v1/audio/transcriptions` | multipart의 `file`과 `model`이 필수다. 기본 언어는 `ko`, 기본 형식은 `json`이다. |
 | `POST /dr/v1/analyses` | multipart 파일 한 개와 선택적 `prompt`, `task`, `language`를 받는다. HTTP 202로 작업 ID를 반환한다. |
@@ -102,7 +102,7 @@ Invoke-RestMethod $url -Method Delete
 - HTTP는 `Content-Length`가 있는 본문을 받는다. 파일명·서버 경로·외부 URL을 열지 않는다. 업로드는 메모리에만 있고 종료 시 해제한다. 추론은 한 번에 한 건이고 대기는 기본 4건이다. 완료 기록은 최대 128건이며 기본 600초 뒤 만료된다. 기본 요청 제한은 대기 포함 1,800초, 개별 디코딩 제한은 120초다. 프로세스를 재시작하면 기록이 사라진다.
 - 잘못된 입력은 400, 없는 모델이나 작업은 404, 용량 초과는 413, 미지원 형식은 415, 음성 누락이나 잘못된 모델 출력은 422, 대기열 초과는 429로 구분한다. 비동기 접수 이후의 실패는 조회 결과의 `error.status`를 확인한다. 원본과 추론 내용은 콘솔 로그에 남기지 않는다. 클라이언트가 받은 JSON에는 실제 내용이 들어 있다.
 - 등록한 `text`와 `vision`은 같은 리비전이어야 한다. 0.8B 전용 투영 폭은 1,024다. `sha256`은 주 파일에 적용한다. 분할 GGUF는 두 번째 조각부터, Safetensors 인덱스는 참조하는 모든 조각에 대해 같은 폴더의 파일명을 키로 하는 `shard_sha256` 객체를 추가한다. 로드 동안 파일을 읽기 전용으로 잡고 해시 검사 중에도 취소를 확인한다. Safetensors는 시각 인코더의 지정된 텐서 배치를 지원한다.
-- `backend`는 모델별로 `auto`, `cpu`, `scalar`, `cuda`를 선택한다. 기본 GPU 여유분은 512 MiB다. 음성 인식 전에 상주 언어 세션을 내린다. 단, 분석에 CPU 전사를 지정했고 가용 RAM이 2 GiB 이상이면 이어서 쓸 텍스트 세션을 유지한다. 시각 인코더와 0.8B 언어 세션은 함께 사용한다. 인코더는 큰 행렬 곱을 CUDA로 보내며 작은 연산과 attention은 CPU에서 처리한다. `auto`는 GPU 타일·층 수를 줄이거나 CPU로 전환할 수 있다.
+- `backend`는 모델별로 `auto`, `cpu`, `scalar`, `cuda`를 선택한다. 기본 GPU 여유분은 512 MiB다. [상주 설정](pipelines.md)에 따라 언어 세션, 음성 인식기, 시각 인코더를 재사용한다. 시각 인코더와 0.8B 언어 세션은 함께 사용한다. 인코더는 큰 행렬 곱을 CUDA로 보내며 작은 연산과 attention은 CPU에서 처리한다. `auto`는 GPU 타일·층 수를 줄이거나 CPU로 전환할 수 있다.
 - `metrics`와 `dr_metrics`의 시간은 ms, 전송량과 메모리는 바이트다. `total_ms`는 대기 시간을 제외한다. `queue_ms`, `text_load_ms`, 전처리와 모델별 로드·추론 시간을 따로 본다. `process_peak_ram_bytes`는 프로세스 시작 후 최대 작업 집합, `peak_gpu_allocated_bytes`는 동시에 사용한 언어 풀과 인코더 임시 버퍼의 최대 합이다. 드라이버와 다른 프로그램을 포함한 장치 사용량은 모델 로드 시점의 `gpu_used_at_model_load_bytes`다. `h2d_bytes`와 `d2h_bytes`는 추론 중 전송량이며 초기 가중치 적재는 별도다.
 
 ## 무엇을 확인했는가

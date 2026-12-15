@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <functional>
 #include <map>
+#include <list>
 #include <memory>
 #include <mutex>
 
@@ -57,6 +58,8 @@ struct ChatOptions {
     TextSink emit;
     std::string scope;
     std::vector<std::string> names;
+    std::function<bool(std::string_view)> accept;
+    std::function<bool()> complete;
 };
 struct Error : std::runtime_error {
     int status;
@@ -65,7 +68,7 @@ struct Error : std::runtime_error {
         std::runtime_error(message),status(status_),code(std::move(code_)) {}
 };
 struct Input {
-    enum Kind { Chat, Transcribe, Analyze, Speech, Image, Video } kind;
+    enum Kind { Chat, Transcribe, Analyze, Pipeline, Speech, Image, Video } kind;
     bool generates() const { return kind>=Speech; }
     Json fields=Json::object();
     std::vector<uint8_t> file;
@@ -79,6 +82,8 @@ struct Progress {
     std::atomic<int> total=0;
     Clock::time_point queued=Clock::now();
     Clock::time_point deadline=Clock::time_point::max();
+    Clock::time_point step_deadline=Clock::time_point::max();
+    std::atomic<size_t> step=0;
     void check() const;
     // A client may poll while a new stage maps its weights. Publish the
     // stage name and its counters together, before that work starts.
@@ -111,6 +116,8 @@ struct Config {
     std::map<std::string,std::shared_ptr<Generator>> generators;
 #endif
     int threads,reserve_mib,max_waiting,ttl,timeout;
+    size_t max_resident;
+    uint64_t resident_budget;
     explicit Config(const std::filesystem::path& path);
     const Entry& get(const std::string& role) const;
 };
@@ -124,7 +131,7 @@ struct Language {
         std::vector<int> tokens;
         Session::Snapshot state;
     } prefix;
-    explicit Language(const Entry& entry,const Config& config);
+    explicit Language(const Entry& entry,const Config& config,uint64_t budget=UINT64_MAX);
     size_t length(const std::string& prompt,const std::string& system={}) const;
     std::string ask(const std::string& prompt,const Check& check,int limit=96,
                     const std::string& system={},VisualInput image={},Json* metrics=nullptr);
@@ -134,15 +141,31 @@ struct Language {
 };
 struct Engine {
     const Config config;
-    std::atomic<const Entry*> resident=nullptr;
     explicit Engine(const std::filesystem::path& path):config(path){}
     Json execute(const Input& request,Progress& progress,Output* output=nullptr);
     Json models() const;
     Json capabilities() const;
     void preload(const std::string& alias);
+    Json infer_plan(const Input& input,Progress& progress);
     void unload();
 private:
-    std::unique_ptr<Language> current;
+    // Only the inference worker mutates the LRU. Readers use the published
+    // byte counts, never the mutable sessions or their CUDA resources.
+    struct Slot {
+        const Entry* entry;
+        std::shared_ptr<void> model;
+        uint64_t gpu;
+    };
+    std::list<Slot> slots;
+    mutable std::mutex status_mutex;
+    std::map<const Entry*,uint64_t> published;
+    uint64_t pool_bytes=0,evictions=0;
+    std::shared_ptr<void> find(const Entry& entry);
+    void remember(const Entry& entry,std::shared_ptr<void> model,uint64_t bytes);
+    bool evict(bool gpu_only=false);
+    void discard(const Entry& entry);
+    const Entry* active=nullptr;
+    uint64_t device_at_load=0;
     double text_load_ms=0;
     Language& load(const std::string& role,const Check& check);
     Json chat(const Json& fields,const Check& check,const TextSink& emit);
@@ -150,6 +173,9 @@ private:
     Json analyze(const Input& input,Progress& progress);
 #endif
 };
+void validate_pipeline(const Input& input);
+Json run_pipeline(Engine& engine,const Input& input,Progress& progress,
+                  const std::filesystem::path& directory,std::shared_ptr<Output>& output);
 // Keep the read-only handles alive until the model loader has opened its mappings.
 using VerifiedFiles = std::vector<std::shared_ptr<void>>;
 struct DigestStats {
