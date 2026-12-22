@@ -9,8 +9,16 @@
 #ifdef DR_MODELS
 #include "safetensors/safetensors.h"
 #endif
+#ifdef _WIN32
 #include <bcrypt.h>
 #include <psapi.h>
+#else
+#include <openssl/sha.h>
+#include <sys/resource.h>
+#include <sys/sysinfo.h>
+#include <thread>
+#include <unicode/ustring.h>
+#endif
 #include <algorithm>
 #include <charconv>
 #include <chrono>
@@ -28,6 +36,17 @@ using Clock=std::chrono::steady_clock;
 double milliseconds(Clock::time_point start) {
     return std::chrono::duration<double,std::milli>(Clock::now()-start).count();
 }
+bool complete_utf8(const std::string& s) {
+#ifdef _WIN32
+    return MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,s.data(),int(s.size()),nullptr,0)>0;
+#else
+    UErrorCode status=U_ZERO_ERROR;
+    int32_t length=0;
+    u_strFromUTF8(nullptr,0,&length,s.data(),int32_t(s.size()),&status);
+    return status==U_BUFFER_OVERFLOW_ERROR;
+#endif
+}
+#ifdef _WIN32
 std::string utf8(const wchar_t* p) {
     int length=WideCharToMultiByte(CP_UTF8,0,p,-1,nullptr,0,nullptr,nullptr);
     if(!length) throw std::invalid_argument("invalid UTF-16 argument");
@@ -36,6 +55,9 @@ std::string utf8(const wchar_t* p) {
     result.pop_back();
     return result;
 }
+#else
+std::string utf8(const char* p) { return p; }
+#endif
 int number(std::string_view arg) {
     int n=0;
     auto [ptr,err]=std::from_chars(arg.data(),arg.data()+arg.size(),n);
@@ -45,7 +67,7 @@ int number(std::string_view arg) {
 }
 struct Args {
     std::map<std::string,std::string> options;
-    Args(int argc,wchar_t** argv,int start) {
+    Args(int argc,std::filesystem::path::value_type** argv,int start) {
         const std::set<std::string> flags={"--chat","--thinking","--strict-backend","--dump-logits","--verbose","--no-eos","--overwrite"};
         const std::set<std::string> parameters={"--ctx","--threads","--gpu-layers","--chunk","--reserve-mib",
             "--activation","--backend","--kv","--tile","--op","--compare","--repeats","--warmup",
@@ -98,7 +120,7 @@ struct Args {
     }
 };
 void usage() {
-    std::cout<<R"(DumbRunner - Windows x64 GGUF inference
+    std::cout<<R"(DumbRunner - x64 GGUF inference
   DumbRunner doctor
   DumbRunner inspect MODEL [--verbose]
   DumbRunner plan MODEL [--ctx 8192] [--gpu-layers auto|N] [--reserve-mib 512]
@@ -213,15 +235,24 @@ double percentile(std::vector<double> v,double f) {
     return v[size_t(std::ceil(v.size()*f))-1];
 }
 std::string stats(const Session& session,const Settings& s) {
+#ifdef _WIN32
     PROCESS_MEMORY_COUNTERS mem{};
     GetProcessMemoryInfo(GetCurrentProcess(),&mem,sizeof(mem));
+    auto peak=mem.PeakWorkingSetSize;
+    auto faults=mem.PageFaultCount;
+#else
+    rusage mem{};
+    getrusage(RUSAGE_SELF,&mem);
+    auto peak=mem.ru_maxrss*1024;
+    auto faults=mem.ru_minflt+mem.ru_majflt;
+#endif
     const auto& t=session.stats();
     std::ostringstream out;
     out<<"\"cpu_layers\":"<<session.placement().split<<",\"threads\":"<<s.threads<<",\"ctx\":"<<s.ctx
        <<",\"chunk\":"<<s.chunk<<",\"kv\":\""<<(s.half?"f16":"f32")<<"\",\"activation\":\""<<(s.i8?"i8x32":"f32")
        <<"\",\"cpu_gemv\":"<<t.cpu_calls<<",\"gpu_gemv\":"<<t.gpu_calls<<",\"generated_gemv\":"<<t.generated_calls
        <<",\"fallbacks\":"<<t.fallbacks<<",\"h2d_bytes\":"<<t.h2d<<",\"d2h_bytes\":"<<t.d2h
-       <<",\"peak_ram\":"<<mem.PeakWorkingSetSize<<",\"page_faults\":"<<mem.PageFaultCount
+       <<",\"peak_ram\":"<<peak<<",\"page_faults\":"<<faults
        <<",\"reserved_gpu\":"<<t.resident<<",\"device_used_after_init\":"<<t.peak_gpu
        <<",\"cpu_ms\":"<<t.cpu_ms<<",\"gpu_ms\":"<<t.gpu_ms<<",\"overlap_estimate_ms\":"<<t.prefill_overlap_ms
        <<",\"prepare_ms\":"<<t.upload_ms;
@@ -229,6 +260,7 @@ std::string stats(const Session& session,const Settings& s) {
 }
 
 std::string sha256(const void* ptr,size_t size) {
+#ifdef _WIN32
     BCRYPT_HASH_HANDLE h{};
     if(BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE,&h,nullptr,0,nullptr,0,0)<0)
         throw std::runtime_error("SHA256 unavailable");
@@ -245,6 +277,11 @@ std::string sha256(const void* ptr,size_t size) {
     auto result=BCryptFinishHash(h,digest,32,0);
     BCryptDestroyHash(h);
     if(result<0) throw std::runtime_error("SHA256 failed");
+#else
+    unsigned char digest[SHA256_DIGEST_LENGTH];
+    if(!SHA256(static_cast<const unsigned char*>(ptr),size,digest))
+        throw std::runtime_error("SHA256 failed");
+#endif
     std::ostringstream os;
     for(auto b:digest) os<<std::hex<<std::setw(2)<<std::setfill('0')<<int(b);
     return os.str();
@@ -282,7 +319,12 @@ void benchmark(const Args& args,const Model& m,const Settings& s,double load_ms)
     }
     std::ostringstream out;
     out<<"{\"benchmark\":\"model\",\"arch\":\""<<m.arch<<"\",\"weights_sha256\":\""<<digest
-       <<"\",\"ids_sha256\":\""<<sha256(ids.data(),ids.size()*sizeof(int))<<"\",\"msvc\":"<<_MSC_FULL_VER
+       <<"\",\"ids_sha256\":\""<<sha256(ids.data(),ids.size()*sizeof(int))
+#ifdef _MSC_VER
+       <<"\",\"msvc\":"<<_MSC_FULL_VER
+#else
+       <<"\",\"compiler\":\""<<__VERSION__<<"\""
+#endif
        <<",\"backend\":\""<<args.get("--backend","auto")<<"\",\"load_ms\":"<<load_ms
        <<",\"prefill\":"<<prefill<<",\"decode\":"<<decode<<",\"warmup\":"<<warm<<",\"repeats\":"<<repeats
        <<",\"prefill_tps\":"<<1000*prefill/percentile(pre,.5)<<",\"decode_tps\":"<<1000*decode/percentile(dec,.5)
@@ -318,7 +360,7 @@ void generate(const Args& args,const Model& m,const Settings& s,double load_ms) 
         if(args.has("--dump-logits")) top(scores);
         if(tok && !stop) {
             pending+=tok->piece(next);
-            if(!pending.empty() && MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,pending.data(),int(pending.size()),nullptr,0)>0){
+            if(!pending.empty() && complete_utf8(pending)){
                 std::cout<<pending<<std::flush;
                 pending.clear();
             }
@@ -448,7 +490,7 @@ int generate_media(const std::string& cmd,const Args& args) {
 }
 }
 #endif
-int run_cli(int argc,wchar_t** argv) {
+int run_cli(int argc,std::filesystem::path::value_type** argv) {
     if(argc<2) {usage();return 0;}
     auto cmd=utf8(argv[1]);
     if(cmd=="--help" || cmd=="help") {usage();return 0;}
@@ -511,12 +553,20 @@ int run_cli(int argc,wchar_t** argv) {
 #endif
     if(cmd=="doctor"){
         auto f=cpu::features();
+#ifdef _WIN32
         MEMORYSTATUSEX mem{};
         mem.dwLength=sizeof(mem);
         GlobalMemoryStatusEx(&mem);
         std::cout<<"DumbRunner x64 MSVC "<<_MSC_FULL_VER<<" AVX2="<<f.avx2<<" FMA="<<f.fma<<" F16C="<<f.f16c
                  <<" threads="<<GetActiveProcessorCount(ALL_PROCESSOR_GROUPS)<<" RAM="<<(mem.ullTotalPhys>>20)
                  <<" MiB free="<<(mem.ullAvailPhys>>20)<<" MiB\n"<<device_info()<<'\n';
+#else
+        struct sysinfo mem{};
+        sysinfo(&mem);
+        std::cout<<"DumbRunner Linux x64 "<<__VERSION__<<" AVX2="<<f.avx2<<" FMA="<<f.fma<<" F16C="<<f.f16c
+                 <<" threads="<<std::thread::hardware_concurrency()<<" RAM="<<(mem.totalram*mem.mem_unit>>20)
+                 <<" MiB free="<<(mem.freeram*mem.mem_unit>>20)<<" MiB\n"<<device_info()<<'\n';
+#endif
         return 0;
     }
     auto sub=cmd=="bench" && argc>2 ? utf8(argv[2]) : "";

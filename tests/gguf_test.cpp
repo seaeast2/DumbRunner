@@ -70,10 +70,10 @@ struct File {
     }
 };
 
-File single(std::string_view name, int shard, int total = 2, uint64_t offset = 32) {
+File single(std::string_view name, int shard, int total = 2, uint64_t offset = 32, int count = 2) {
     File f(1, 4);
     f.string("general.architecture", "qwen2");
-    f.integer("split.count", 2);
+    f.integer("split.count", count);
     f.integer("split.no", shard);
     f.integer("split.tensors.count", total);
     f.text(name); f.put<uint32_t>(2); f.put<uint64_t>(32); f.put<uint64_t>(1);
@@ -89,6 +89,10 @@ void test_files(const fs::path& prefix) {
     TempFile a{prefix.string() + "-00001-of-00002.gguf"};
     TempFile b{prefix.string() + "-00002-of-00002.gguf"};
     const auto first = single("embd", 0), last = single("output", 1);
+    single("embd", 0, 1, 32, 0).write(a.path);
+    check(ModelIndex(a.path).tensors().size() == 1, "complete unsplit export");
+    single("embd", 0, 2, 32, 0).write(a.path);
+    reject([&]{ ModelIndex model(a.path); }, "incomplete unsplit export accepted");
     first.write(a.path);
     reject([&]{ ModelIndex model(a.path); }, "missing shard accepted");
     last.write(b.path);

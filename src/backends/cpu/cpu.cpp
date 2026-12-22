@@ -6,7 +6,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#ifdef _MSC_VER
 #include <intrin.h>
+#endif
 #include <limits>
 #include <sstream>
 #include <stdexcept>
@@ -23,6 +25,10 @@ void avx2(int type, const uint8_t* w, const float* x, float* y,
 
 Features features() {
     static const Features result = [] {
+#ifndef _MSC_VER
+        return Features{bool(__builtin_cpu_supports("avx2")), bool(__builtin_cpu_supports("fma")),
+                        bool(__builtin_cpu_supports("f16c"))};
+#else
         int r[4];
         __cpuid(r, 0);
         const int max_leaf = r[0];
@@ -37,6 +43,7 @@ Features features() {
             f.avx2 = (r[1] & (1 << 5)) != 0;
         }
         return f;
+#endif
     }();
     return result;
 }

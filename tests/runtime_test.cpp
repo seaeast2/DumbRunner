@@ -7,7 +7,13 @@
 #include <iostream>
 #include <random>
 #include <stdexcept>
+#ifdef _WIN32
 #include <process.h>
+constexpr auto process_id = _getpid;
+#else
+#include <unistd.h>
+constexpr auto process_id = getpid;
+#endif
 
 using namespace dr;
 namespace {
@@ -36,7 +42,7 @@ struct Bytes : std::vector<uint8_t> {
 };
 
 struct File {
-    std::filesystem::path path = "runtime-test-" + std::to_string(_getpid()) + ".gguf";
+    std::filesystem::path path = "runtime-test-" + std::to_string(process_id()) + ".gguf";
     ~File() { std::error_code ignored; std::filesystem::remove(path, ignored); }
 };
 

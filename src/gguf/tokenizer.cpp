@@ -1,8 +1,14 @@
 #include "gguf.h"
 
+#ifdef _WIN32
 #include <icu.h>
 #pragma comment(lib, "icu.lib") // Windows SDK, Unicode regex with UTF-8 native offsets
 
+#else
+#include <unicode/unorm2.h>
+#include <unicode/uregex.h>
+#include <unicode/ustring.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <optional>

@@ -3,8 +3,13 @@
 #include <unordered_map>
 #include <algorithm>
 #include "workers.h"
+#ifdef _WIN32
 #include <windows.h>
 #include <DirectXPackedVector.h>
+#else
+#include <bit>
+#include <fstream>
+#endif
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -23,6 +28,25 @@ namespace dr {
 namespace {
 using Clock = std::chrono::steady_clock;
 double ms(Clock::time_point t) {return std::chrono::duration<double,std::milli>(Clock::now()-t).count();}
+struct HostMemory { size_t total{}, available{}; };
+HostMemory host_memory() {
+#ifdef _WIN32
+    MEMORYSTATUSEX mem{sizeof(mem)};
+    if (GlobalMemoryStatusEx(&mem)) return {mem.ullTotalPhys, mem.ullAvailPhys};
+    return {};
+#else
+    std::ifstream input("/proc/meminfo");
+    HostMemory mem;
+    std::string key, unit;
+    size_t value;
+    while (input >> key >> value >> unit) {
+        if (key == "MemTotal:") mem.total = value * 1024;
+        if (key == "MemAvailable:") mem.available = value * 1024;
+        if (mem.total && mem.available) break;
+    }
+    return mem;
+#endif
+}
 constexpr size_t MiB=1ull<<20;
 #ifdef DR_CUDA
 void check(cudaError_t e) {
@@ -223,11 +247,10 @@ struct Session::Impl {
                 ", available "+std::to_string(p.available));
         auto start=Clock::now();
         const size_t work=Scratch{}.init(m,s.ctx);
-        MEMORYSTATUSEX sys{sizeof(sys)};
-        GlobalMemoryStatusEx(&sys);
-        if(p.cpu_cache+4*work>sys.ullAvailPhys || p.cpu_weights+p.cpu_cache+4*work>sys.ullTotalPhys)
+        auto sys=host_memory();
+        if(p.cpu_cache+4*work>sys.available || p.cpu_weights+p.cpu_cache+4*work>sys.total)
             throw BudgetExceeded("host RAM budget exceeded, minimum bytes for cache and workspace "+
-                std::to_string(p.cpu_cache+4*work)+", available "+std::to_string(sys.ullAvailPhys));
+                std::to_string(p.cpu_cache+4*work)+", available "+std::to_string(sys.available));
         memory.resize(work);
         host.init(m,s.ctx,memory.data());
         quant.resize((std::max({m.width,m.hidden,m.heads*m.dim,m.sv*m.sd})+31)/32);
@@ -378,7 +401,11 @@ struct Session::Impl {
         auto put=[&](float* dest,const float* x) {
             if(!s.half) std::copy_n(x,kv,dest+offset);
             else for(int i=0;i<kv;i++){
+#ifdef _WIN32
                 uint16_t half=DirectX::PackedVector::XMConvertFloatToHalf(x[i]);
+#else
+                auto half=std::bit_cast<uint16_t>(static_cast<_Float16>(x[i]));
+#endif
                 std::memcpy(reinterpret_cast<std::byte*>(dest)+(offset+i)*2,&half,2);
             }
         };
@@ -617,8 +644,7 @@ Session::Snapshot Session::snapshot(size_t limit) const {
     if(r.gpu_enabled() || !r.pos || r.image_rows) return {};
     size_t count=0;
     for(const auto& l:r.m.layers) count+=r.m.cache(l,r.pos,r.s.half);
-    MEMORYSTATUSEX ram{sizeof(ram)};
-    if(count>limit || !GlobalMemoryStatusEx(&ram) || ram.ullAvailPhys<count+256*MiB) return {};
+    if(count>limit || host_memory().available<count+256*MiB) return {};
     Snapshot out;
     out.position=r.pos;
     out.data.resize(count);

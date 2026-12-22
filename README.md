@@ -1,8 +1,39 @@
 # DumbRunner
 
-Windows x64용 C++20 로컬 추론 러너입니다. 기본 빌드는 GGUF 텍스트 생성과 컴파일러 실험을 지원합니다. 멀티모달 빌드는 Whisper 음성 인식, Qwen3.5 이미지·영상 분석, 로컬 HTTP 서버를 추가합니다. CPU에서는 스칼라 C++ 또는 AVX2를, GTX 1070에서는 CUDA를 사용합니다.
+Windows x64와 Linux x86-64용 C++20 로컬 추론 러너입니다. 기본 빌드는 GGUF 텍스트 생성과 컴파일러 실험을 지원합니다. Windows 멀티모달 빌드는 Whisper 음성 인식, Qwen3.5 이미지·영상 분석, 로컬 HTTP 서버를 추가합니다. CPU에서는 스칼라 C++ 또는 AVX2를, GTX 1070에서는 CUDA를 사용합니다.
 
-[아키텍처 안내](docs/dumrunner-architecture-guide.md)에서 모델 상주와 요청 처리 흐름을 살펴볼 수 있습니다. Linux 지원은 [Ubuntu·Linux 이식 개발 계획](docs/linux-porting-plan.md)에 정리한 설계 단계입니다.
+[아키텍처 안내](docs/dumrunner-architecture-guide.md)에서 모델 상주와 요청 처리 흐름을 살펴볼 수 있습니다. Linux에서는 GGUF 텍스트 CLI를 지원합니다. 서버와 멀티모달 기능은 [Ubuntu·Linux 이식 개발 계획](docs/linux-porting-plan.md)을 참고하세요.
+
+## Linux에서 GGUF 실행
+
+Ubuntu 26.04.1, GCC 15.2, CMake, Ninja, ICU 78, OpenSSL 3 환경에서 검증했습니다. 빌드에는 `libicu-dev`와 `libssl-dev`가 필요합니다. CPU 전용 빌드는 다음과 같습니다.
+
+```bash
+cmake -S . -B build/linux-cpu -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build/linux-cpu
+ctest --test-dir build/linux-cpu --output-on-failure
+dr=./build/linux-cpu/DumbRunner
+```
+
+CUDA 13.5와 RTX 5060에서 검증한 GPU 빌드입니다. 다른 GPU에서는 장치에 맞게 아키텍처를 지정하세요.
+
+```bash
+cmake -S . -B build/linux -G Ninja -DCMAKE_BUILD_TYPE=Release -DDR_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120
+cmake --build build/linux
+ctest --test-dir build/linux --output-on-failure
+dr=./build/linux/DumbRunner
+```
+
+선택한 빌드로 실행합니다. `auto`는 가용 VRAM에 맞춰 GPU에 올릴 층 수를 정합니다.
+
+```bash
+model="$HOME/ai/models/qwen2.5-coder-7b-instruct-q4_k_m.gguf"
+"$dr" doctor
+"$dr" run "$model" --backend auto --ctx 512 --threads 6 --chat \
+  --prompt '대한민국의 수도는 어디인가요? 도시 이름만 답하세요.' --max-new 16
+```
+
+Qwen2.5-Coder 7B Instruct(Q4_K_M, Q6_K, Q8_0)와 Qwen3.5 9B(Q6_K)에서 위 질문에 대한 응답과 EOS 종료를 확인했습니다. Qwen3-Coder 30B A3B(`qwen3moe`)와 Gemma 4 12B(`gemma4`)는 현재 모델 실행기가 지원하지 않습니다. 아래 PowerShell 절차는 Windows용입니다.
 
 ## 백그라운드 모델 연결
 

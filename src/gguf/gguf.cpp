@@ -3,7 +3,15 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <cerrno>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <bit>
@@ -109,6 +117,29 @@ void unpack_k(GgmlType type, const uint8_t* b, float* out) {
 }
 
 struct Mapping {
+#ifndef _WIN32
+    int fd = -1;
+    const std::byte* base = nullptr;
+    size_t bytes = 0;
+
+    ~Mapping() {
+        if (base) munmap(const_cast<std::byte*>(base), bytes);
+        if (fd >= 0) close(fd);
+    }
+
+    void open(const std::filesystem::path& path) {
+        fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) throw std::system_error(errno, std::generic_category(), "Open GGUF");
+        struct stat info{};
+        if (fstat(fd, &info)) throw std::system_error(errno, std::generic_category(), "Get GGUF size");
+        if (!S_ISREG(info.st_mode)) invalid("expected regular GGUF file");
+        if (info.st_size < 24) invalid("truncated header");
+        bytes = static_cast<size_t>(info.st_size);
+        void* view = mmap(nullptr, bytes, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (view == MAP_FAILED) throw std::system_error(errno, std::generic_category(), "Map GGUF");
+        base = static_cast<const std::byte*>(view);
+    }
+#else
     HANDLE file = INVALID_HANDLE_VALUE;
     HANDLE mapping = nullptr;
     const std::byte* base = nullptr;
@@ -137,6 +168,7 @@ struct Mapping {
         base = static_cast<const std::byte*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0));
         if (!base) fail("Map GGUF");
     }
+#endif
 };
 
 struct Reader {
@@ -331,7 +363,11 @@ ModelIndex::ModelIndex(const std::filesystem::path& path, bool load_siblings)
         if (!impl_->metadata.emplace(key, Field(r)).second)
             invalid("duplicate key: " + key);
     }
-    const auto count = integer("split.count", 1);
+    auto count = integer("split.count", 1);
+    // Some single-file exports retain zeroed split fields. Require a complete tensor table.
+    if (count == 0 && nt && integer("split.no", -1) == 0 &&
+        integer("split.tensors.count", -1) == static_cast<int64_t>(nt))
+        count = 1;
     const auto shard = integer("split.no", count > 1 ? -1 : 0);
     if (count < 1 || count > 65535 || shard < 0 || shard >= count)
         invalid("invalid split metadata");
