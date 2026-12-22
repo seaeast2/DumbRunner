@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -40,7 +41,8 @@ struct TensorView {
 
 class ModelIndex {
 public:
-    explicit ModelIndex(const std::filesystem::path& file);
+    using Resolve = std::function<std::filesystem::path(const std::filesystem::path&)>;
+    explicit ModelIndex(const std::filesystem::path& file, const Resolve& resolve = {});
     std::string architecture() const;
     uint64_t file_size() const;
     const std::vector<TensorView>& tensors() const;
@@ -55,7 +57,7 @@ public:
     std::vector<int64_t> integers(std::string_view key) const;
     std::vector<double> numbers(std::string_view key) const;
 private:
-    ModelIndex(const std::filesystem::path& file, bool load_siblings);
+    ModelIndex(const std::filesystem::path& file, bool load_siblings, const Resolve& resolve);
     struct Impl;
     std::shared_ptr<Impl> impl_;
 };

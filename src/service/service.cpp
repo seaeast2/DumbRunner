@@ -5,9 +5,19 @@
 #include "media/encode.h"
 #endif
 #include "runtime/budget.h"
+#ifdef _WIN32
 #include <windows.h>
 #include <psapi.h>
 #include <bcrypt.h>
+#else
+#include <openssl/evp.h>
+#include <unicode/utf8.h>
+#include <sys/file.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include <algorithm>
 #include <fstream>
 #include <set>
@@ -20,6 +30,18 @@
 
 namespace dr::service {
 namespace {
+bool valid_utf8(std::string_view text) {
+#ifdef _WIN32
+    return text.empty() || MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,text.data(),int(text.size()),nullptr,0);
+#else
+    for(size_t i=0;i<text.size();) {
+        UChar32 c;
+        U8_NEXT(text.data(),i,text.size(),c);
+        if(c<0) return false;
+    }
+    return true;
+#endif
+}
 [[noreturn]] void invalid(std::string message) {
     throw Error(400,"invalid_request",std::move(message));
 }
@@ -39,6 +61,7 @@ std::filesystem::path sibling_path(const Entry& entry,const std::string& name) {
 }
 std::string file_digest(const std::filesystem::path& path,VerifiedFiles& locks,const Check& poll,DigestStats* stats) {
     if(poll) poll();
+#ifdef _WIN32
     // Deny writes and renames until the loader has mapped this exact file.
     HANDLE handle=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,
                               FILE_FLAG_SEQUENTIAL_SCAN,nullptr);
@@ -53,11 +76,27 @@ std::string file_digest(const std::filesystem::path& path,VerifiedFiles& locks,c
     } h;
     auto check=[](NTSTATUS status){ if(status<0) throw std::runtime_error("SHA256 failed"); };
     check(BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE,&h.value,nullptr,0,nullptr,0,0));
+#else
+    auto file=std::shared_ptr<int>(new int(-1),[](int* fd){ if(*fd>=0) close(*fd); delete fd; });
+    *file=open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NONBLOCK);
+    struct stat info{};
+    if(*file<0 || fstat(*file,&info) || !S_ISREG(info.st_mode) || flock(*file,LOCK_SH|LOCK_NB))
+        throw Error(503,"model_unavailable","model file missing, invalid or in use");
+    std::unique_ptr<EVP_MD_CTX,decltype(&EVP_MD_CTX_free)> h(EVP_MD_CTX_new(),EVP_MD_CTX_free);
+    auto check=[](int ok){ if(ok!=1) throw std::runtime_error("SHA256 failed"); };
+    check(h && EVP_DigestInit_ex(h.get(),EVP_sha256(),nullptr));
+#endif
     std::vector<unsigned char> block(1<<20);
     for(;;) {
-        DWORD n=0;
         auto t=stats?Clock::now():Clock::time_point{};
+#ifdef _WIN32
+        DWORD n=0;
         if(!ReadFile(handle,block.data(),DWORD(block.size()),&n,nullptr))
+#else
+        auto n=read(*file,block.data(),block.size());
+        if(n<0 && errno==EINTR) continue;
+        if(n<0)
+#endif
             throw Error(503,"model_unavailable","cannot read model file");
         if(stats) {
             stats->read_ms+=elapsed(t);
@@ -65,13 +104,22 @@ std::string file_digest(const std::filesystem::path& path,VerifiedFiles& locks,c
             t=Clock::now();
         }
         if(!n) break;
+#ifdef _WIN32
         check(BCryptHashData(h.value,block.data(),n,0));
+#else
+        check(EVP_DigestUpdate(h.get(),block.data(),n));
+#endif
         if(stats) stats->hash_ms+=elapsed(t);
         if(poll) poll();
     }
-    locks.push_back(std::move(file));
     unsigned char hash[32];
+#ifdef _WIN32
+    locks.push_back(std::move(file));
     check(BCryptFinishHash(h.value,hash,32,0));
+#else
+    locks.emplace(path,std::move(file));
+    check(EVP_DigestFinal_ex(h.get(),hash,nullptr));
+#endif
     std::string hex;
     for(auto b:hash) {
         constexpr char digits[]="0123456789abcdef";
@@ -237,8 +285,8 @@ const Entry& Config::get(const std::string& role) const {
     if(it==models.end()) throw Error(503,"model_unavailable","missing registration for "+role);
     return it->second;
 }
-Language::Language(const Entry& entry,const Config& config,uint64_t budget)
-    :model(ModelIndex(entry.path)),tokenizer(model.index),settings(settings_for(model,entry,config,budget)),session(model,settings) {}
+Language::Language(const Entry& entry,const Config& config,uint64_t budget,const ModelIndex::Resolve& resolve)
+    :model(ModelIndex(entry.path,resolve)),tokenizer(model.index),settings(settings_for(model,entry,config,budget)),session(model,settings) {}
 
 size_t Language::length(const std::string& prompt,const std::string& system) const {
     return tokenizer.chat(prompt,system).size();
@@ -339,7 +387,7 @@ Json Language::complete(const std::string& prompt,const std::string& system,floa
     if(chat.emit) options.emit=[&](int id,bool,const std::vector<float>&){
         pending+=tokenizer.piece(id);
         if(pending.size()>8192) throw Error(422,"invalid_output","invalid UTF-8 sequence");
-        if(!pending.empty() && MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,pending.data(),int(pending.size()),nullptr,0)){
+        if(!pending.empty() && valid_utf8(pending)){
             chat.emit(pending);
             pending.clear();
         }
@@ -352,10 +400,9 @@ Json Language::complete(const std::string& prompt,const std::string& system,floa
     auto content=assistant_prefix+tokenizer.decode(out.ids);
     // At the output cap a UTF-8 character can be split between BPE pieces.
     if(out.reason!="eos") {
-        for(int i=0;i<3 && !content.empty() && !MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,content.data(),
-            int(content.size()),nullptr,0);++i) content.pop_back();
+        for(int i=0;i<3 && !content.empty() && !valid_utf8(content);++i) content.pop_back();
     }
-    if(!content.empty() && !MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,content.data(),int(content.size()),nullptr,0))
+    if(!content.empty() && !valid_utf8(content))
         throw Error(422,"invalid_output","invalid UTF-8 output");
     if(check) check();
     if(out.reason=="eos" || (out.reason=="limit" && chat.names.empty())) prefix=std::move(tentative);
@@ -464,11 +511,18 @@ Language& Engine::load(const std::string& role,const Check& check) {
     if(!model) {
         auto started=Clock::now();
         const auto verified=verify_file(entry,check);
+        ModelIndex::Resolve resolve;
+#ifndef _WIN32
+        // Pin each verified inode across renames. Linux flock is advisory.
+        resolve=[&verified](const std::filesystem::path& path) {
+            return std::filesystem::path("/proc/self/fd")/std::to_string(*verified.at(path));
+        };
+#endif
         while(slots.size()>=config.max_resident) evict();
         for(;;) {
             if(check) check();
             try {
-                model=std::make_shared<Language>(entry,config,config.resident_budget-pool_bytes);
+                model=std::make_shared<Language>(entry,config,config.resident_budget-pool_bytes,resolve);
                 break;
             } catch(const DeviceOOM&) {
                 if(!evict(true)) throw;
@@ -664,11 +718,20 @@ Json Engine::execute(const Input& request,Progress& progress,[[maybe_unused]] Ou
             metrics["total_ms"]=elapsed(start);
             metrics["queue_ms"]=std::chrono::duration<double,std::milli>(start-progress.queued).count();
             metrics["text_load_ms"]=text_load_ms;
+#ifdef _WIN32
             PROCESS_MEMORY_COUNTERS ram{};
             if(GetProcessMemoryInfo(GetCurrentProcess(),&ram,sizeof(ram))) {
                 metrics["working_set_bytes"]=ram.WorkingSetSize;
                 metrics["process_peak_ram_bytes"]=ram.PeakWorkingSetSize;
             }
+#else
+            struct rusage usage{};
+            if(getrusage(RUSAGE_SELF,&usage)==0)
+                metrics["process_peak_ram_bytes"]=uint64_t(usage.ru_maxrss)*1024;
+            uint64_t total=0,rss=0;
+            if(std::ifstream("/proc/self/statm")>>total>>rss)
+                metrics["working_set_bytes"]=rss*sysconf(_SC_PAGESIZE);
+#endif
             metrics["resident_gpu_bytes"]=pool_bytes;
             auto scratch=[&](const char* name)->uint64_t {
                 return metrics.contains(name)?metrics.at(name).value("peak_workspace",uint64_t(0)):0;

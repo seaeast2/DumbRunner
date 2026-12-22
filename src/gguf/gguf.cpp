@@ -345,12 +345,12 @@ struct ModelIndex::Impl {
     }
 };
 
-ModelIndex::ModelIndex(const std::filesystem::path& path) : ModelIndex(path, true) {}
+ModelIndex::ModelIndex(const std::filesystem::path& path, const Resolve& resolve) : ModelIndex(path, true, resolve) {}
 
-ModelIndex::ModelIndex(const std::filesystem::path& path, bool load_siblings)
+ModelIndex::ModelIndex(const std::filesystem::path& path, bool load_siblings, const Resolve& resolve)
     : impl_(std::make_shared<Impl>()) {
     auto& f = impl_->mapping;
-    f.open(path);
+    f.open(resolve ? resolve(path) : path);
     impl_->total_bytes = f.bytes;
     Reader r{f.base, f.bytes};
     if (r.get<uint32_t>() != 0x46554747) invalid("bad magic");
@@ -416,14 +416,15 @@ ModelIndex::ModelIndex(const std::filesystem::path& path, bool load_siblings)
     const auto total = integer("split.tensors.count", -1);
     if (total < count || total > 1000000) invalid("bad split.tensors.count");
     const auto suffix = [count](int64_t n) {
-        const auto digits = [](int64_t v) { return std::to_wstring(100000 + v).substr(1); };
-        return L"-" + digits(n) + L"-of-" + digits(count) + L".gguf";
+        const auto digits = [](int64_t v) { return std::to_string(100000 + v).substr(1); };
+        return "-" + digits(n) + "-of-" + digits(count) + ".gguf";
     };
-    auto prefix = path.filename().wstring();
-    if (!prefix.ends_with(suffix(1))) invalid("filename disagrees with split.count");
+    auto prefix = path.filename().u8string();
+    if (!std::string(prefix.begin(), prefix.end()).ends_with(suffix(1))) invalid("filename disagrees with split.count");
     prefix.resize(prefix.size() - suffix(1).size());
     for (int64_t n = 1; n < count; ++n) {
-        ModelIndex part(path.parent_path() / (prefix + suffix(n + 1)), false);
+        auto tail = suffix(n + 1);
+        ModelIndex part(path.parent_path() / (prefix + std::u8string(tail.begin(), tail.end())), false, resolve);
         if (part.integer("split.no", -1) != n || part.integer("split.count", -1) != count ||
             part.integer("split.tensors.count", -1) != total ||
             (part.has("general.architecture") && part.architecture() != architecture()))

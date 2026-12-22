@@ -6,7 +6,11 @@
 #include <fstream>
 #endif
 
+#ifdef _WIN32
 #include <bcrypt.h>
+#else
+#include <openssl/rand.h>
+#endif
 #include <algorithm>
 #include <charconv>
 #include <condition_variable>
@@ -40,7 +44,11 @@ void reply(Response& res, int status, const Json& body) {
 
 std::string job_id() {
     unsigned char bytes[16];
+#ifdef _WIN32
     if (BCryptGenRandom(nullptr, bytes, sizeof bytes, BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0)
+#else
+    if (RAND_bytes(bytes, sizeof bytes) != 1)
+#endif
         throw Error(500, "id_generation", "unable to create job ID");
     std::string id;
     for (auto b : bytes) {

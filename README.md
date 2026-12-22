@@ -2,7 +2,7 @@
 
 Windows x64와 Linux x86-64용 C++20 로컬 추론 러너입니다. 기본 빌드는 GGUF 텍스트 생성과 컴파일러 실험을 지원합니다. Windows 멀티모달 빌드는 Whisper 음성 인식, Qwen3.5 이미지·영상 분석, 로컬 HTTP 서버를 추가합니다. CPU에서는 스칼라 C++ 또는 AVX2를, GTX 1070에서는 CUDA를 사용합니다.
 
-[아키텍처 안내](docs/dumrunner-architecture-guide.md)에서 모델 상주와 요청 처리 흐름을 살펴볼 수 있습니다. Linux에서는 GGUF 텍스트 CLI를 지원합니다. 서버와 멀티모달 기능은 [Ubuntu·Linux 이식 개발 계획](docs/linux-porting-plan.md)을 참고하세요.
+[아키텍처 안내](docs/dumrunner-architecture-guide.md)에서 모델 상주와 요청 처리 흐름을 살펴볼 수 있습니다. Linux에서는 GGUF 텍스트 CLI와 로컬 HTTP 서버를 지원합니다. 멀티모달 기능은 [Ubuntu·Linux 이식 개발 계획](docs/linux-porting-plan.md)을 참고하세요.
 
 ## Linux에서 GGUF 실행
 
@@ -34,6 +34,35 @@ model="$HOME/ai/models/qwen2.5-coder-7b-instruct-q4_k_m.gguf"
 ```
 
 Qwen2.5-Coder 7B Instruct(Q4_K_M, Q6_K, Q8_0)와 Qwen3.5 9B(Q6_K)에서 위 질문에 대한 응답과 EOS 종료를 확인했습니다. Qwen3-Coder 30B A3B(`qwen3moe`)와 Gemma 4 12B(`gemma4`)는 현재 모델 실행기가 지원하지 않습니다. 아래 PowerShell 절차는 Windows용입니다.
+
+## Linux 텍스트 서버
+
+`curl`과 `sha256sum`으로 Windows와 같은 버전의 헤더를 준비합니다. 재빌드할 때는 기존 헤더의 해시만 검사합니다. 테스트는 Python 3과 루프백 포트를 사용합니다.
+
+```bash
+./scripts/setup-server.sh
+cmake -S . -B build-server -G Ninja -DCMAKE_BUILD_TYPE=Release -DDR_SERVER=ON
+cmake --build build-server -j4
+ctest --test-dir build-server --output-on-failure
+./build-server/DumbRunner serve --config configs/text.json --host 127.0.0.1 --port 1234
+```
+
+`configs/text.json` 예시입니다. 상대 경로는 설정 파일의 위치를 기준으로 해석합니다. 해당 모델과 일치하는 SHA-256을 확인하세요.
+
+```json
+{
+  "text": {
+    "id": "qwen25-coder-7b",
+    "path": "../models/qwen2.5-coder-7b-instruct-q4_k_m.gguf",
+    "sha256": "46caa6175bbef0b12ffe552f702fb3949cb72c11acc29fdc935e10640b57f5a9",
+    "backend": "cpu",
+    "context": 8192
+  },
+  "threads": 6
+}
+```
+
+`/health`, `/v1/models`, `/v1/chat/completions`와 텍스트 스트리밍을 사용합니다. Linux에서는 해시를 확인한 파일을 `/proc/self/fd`로 매핑합니다. 파일 잠금은 협조적이므로 사용 중인 모델을 덮어쓰지 마세요. 서버를 중지한 후 파일을 교체하세요.
 
 ## 백그라운드 모델 연결
 

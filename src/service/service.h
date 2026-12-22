@@ -131,7 +131,8 @@ struct Language {
         std::vector<int> tokens;
         Session::Snapshot state;
     } prefix;
-    explicit Language(const Entry& entry,const Config& config,uint64_t budget=UINT64_MAX);
+    explicit Language(const Entry& entry,const Config& config,uint64_t budget=UINT64_MAX,
+                      const ModelIndex::Resolve& resolve={});
     size_t length(const std::string& prompt,const std::string& system={}) const;
     std::string ask(const std::string& prompt,const Check& check,int limit=96,
                     const std::string& system={},VisualInput image={},Json* metrics=nullptr);
@@ -177,7 +178,11 @@ void validate_pipeline(const Input& input);
 Json run_pipeline(Engine& engine,const Input& input,Progress& progress,
                   const std::filesystem::path& directory,std::shared_ptr<Output>& output);
 // Keep the read-only handles alive until the model loader has opened its mappings.
+#ifdef _WIN32
 using VerifiedFiles = std::vector<std::shared_ptr<void>>;
+#else
+using VerifiedFiles = std::map<std::filesystem::path,std::shared_ptr<int>>;
+#endif
 struct DigestStats {
     uint64_t bytes=0;
     double read_ms=0,hash_ms=0;

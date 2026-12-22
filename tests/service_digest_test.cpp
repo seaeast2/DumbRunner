@@ -2,7 +2,15 @@
 #include "service/direction.h"
 #include <fstream>
 #include <iostream>
+#ifdef _WIN32
 #include <process.h>
+constexpr auto process_id = _getpid;
+#else
+#include <unistd.h>
+constexpr auto process_id = getpid;
+#include <fcntl.h>
+#include <sys/file.h>
+#endif
 
 namespace fs = std::filesystem;
 using namespace dr::service;
@@ -24,7 +32,7 @@ template<class F> void rejects(const char* code, F fn) {
 
 // Digest verification runs before model parsing, so small known byte strings suffice.
 struct Files {
-    fs::path root = fs::temp_directory_path() / ("dr-digest-" + std::to_string(_getpid()));
+    fs::path root = fs::temp_directory_path() / ("dr-digest-" + std::to_string(process_id()));
     std::vector<fs::path> created;
     Files() { require(fs::create_directory(root), "cannot create test directory"); }
     fs::path write(const std::string& name, const std::string& bytes) {
@@ -80,8 +88,15 @@ void verify_registry() {
     {
         const auto verified = verify_file(model);
         require(verified.size() == 2, "GGUF shard count");
+#ifdef _WIN32
         std::ofstream blocked(second, std::ios::app | std::ios::binary);
         require(!blocked, "verified shard remained writable during model load");
+#else
+        int fd = open(second.c_str(), O_RDWR);
+        require(fd >= 0, "open competing writer");
+        require(flock(fd, LOCK_EX | LOCK_NB) < 0 && errno == EWOULDBLOCK, "missing shared lock");
+        close(fd);
+#endif
     }
     files.write(sibling, "abc");
     rejects("hash_mismatch", [&] { (void)verify_file(model); });
