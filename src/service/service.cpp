@@ -413,7 +413,7 @@ Json Language::complete(const std::string& prompt,const std::string& system,floa
                         {"gpu_available_at_model_load_bytes",session.placement().available},
                         {"decode_tps",out.decode_ms>0 ? 1000.*(out.ids.size()-1)/out.decode_ms:0.},
                         {"h2d_bytes",after.h2d-before.h2d},{"d2h_bytes",after.d2h-before.d2h},
-                        {"gpu_layers",model.layers.size()-session.placement().split},{"gpu_pool",after.resident}}}};
+                        {"cpu_layers",session.placement().split},{"gpu_layers",model.layers.size()-session.placement().split},{"gpu_pool",after.resident}}}};
 }
 std::string Language::ask(const std::string& prompt,const Check& check,int limit,
                           const std::string& system,VisualInput image,Json* metrics) {

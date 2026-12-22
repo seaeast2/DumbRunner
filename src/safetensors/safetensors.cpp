@@ -1,6 +1,13 @@
 #include "safetensors.h"
 #include <json.hpp>
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -23,6 +30,7 @@ void require(bool condition, const std::string& message) {
     if (!condition) invalid(message);
 }
 
+#ifdef _WIN32
 struct Mapping {
     HANDLE file = INVALID_HANDLE_VALUE, section = nullptr;
     const std::byte* data = nullptr;
@@ -54,6 +62,25 @@ Buffer load(const fs::path& path, bool shard) {
     if (!m->data) fail();
     return Buffer::mapped(std::shared_ptr<const std::byte>(m, m->data), bytes);
 }
+
+#else
+Buffer load(const fs::path& path, bool shard) {
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | (shard ? O_NOFOLLOW : 0));
+    if (fd < 0) throw std::system_error(errno, std::generic_category(), "open Safetensors");
+    struct stat info{};
+    if (fstat(fd, &info) || !S_ISREG(info.st_mode) || info.st_size <= 0) {
+        close(fd);
+        invalid("expected nonempty regular file");
+    }
+    const size_t bytes = info.st_size;
+    void* ptr = mmap(nullptr, bytes, PROT_READ, MAP_PRIVATE, fd, 0);
+    const int error = errno;
+    close(fd);
+    if (ptr == MAP_FAILED) throw std::system_error(error, std::generic_category(), "map Safetensors");
+    return Buffer::mapped(std::shared_ptr<const std::byte>(static_cast<const std::byte*>(ptr),
+        [bytes](const std::byte* p) { munmap(const_cast<std::byte*>(p), bytes); }), bytes);
+}
+#endif
 
 Json parse(const std::byte* bytes, uint64_t length) {
     const char* text = reinterpret_cast<const char*>(bytes);

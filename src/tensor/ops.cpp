@@ -711,9 +711,14 @@ void configure(Device device,int threads,uint64_t reserve,bool summarize) {
     exec.threads=threads;
     exec.reserve=reserve;
     exec.device=device;
+#ifdef _WIN32
     char value[8]{};
     size_t size=0;
     exec.detailed=getenv_s(&size,value,sizeof(value),"DR_PROFILE")==0 && size==2 && value[0]=='1';
+#else
+    const char* value=std::getenv("DR_PROFILE");
+    exec.detailed=value && std::strcmp(value,"1")==0;
+#endif
     exec.profile=Json::array();
     exec.summarize=summarize;
     exec.stage_index.clear();

@@ -5,7 +5,13 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#ifdef _WIN32
 #include <process.h>
+constexpr auto process_id = _getpid;
+#else
+#include <unistd.h>
+constexpr auto process_id = getpid;
+#endif
 #include <stdexcept>
 
 namespace fs = std::filesystem;
@@ -23,7 +29,7 @@ template<class F> void rejects(F fn) {
 }
 
 struct Fixture {
-    fs::path root = fs::temp_directory_path() / ("dr-safetensors-" + std::to_string(_getpid()));
+    fs::path root = fs::temp_directory_path() / ("dr-safetensors-" + std::to_string(process_id()));
     fs::path a = root / "a.safetensors", b = root / "b.safetensors";
     fs::path index = root / "model.safetensors.index.json";
     Fixture() { require(fs::create_directory(root), "cannot create test directory"); }

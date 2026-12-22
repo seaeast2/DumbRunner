@@ -2,7 +2,7 @@
 
 Windows x64와 Linux x86-64용 C++20 로컬 추론 러너입니다. 기본 빌드는 GGUF 텍스트 생성과 컴파일러 실험을 지원합니다. Windows 멀티모달 빌드는 Whisper 음성 인식, Qwen3.5 이미지·영상 분석, 로컬 HTTP 서버를 추가합니다. CPU에서는 스칼라 C++ 또는 AVX2를, GTX 1070에서는 CUDA를 사용합니다.
 
-[아키텍처 안내](docs/dumrunner-architecture-guide.md)에서 모델 상주와 요청 처리 흐름을 살펴볼 수 있습니다. Linux에서는 GGUF 텍스트 CLI와 로컬 HTTP 서버를 지원합니다. 멀티모달 기능은 [Ubuntu·Linux 이식 개발 계획](docs/linux-porting-plan.md)을 참고하세요.
+[아키텍처 안내](docs/dumrunner-architecture-guide.md)에서 모델 상주와 요청 처리 흐름을 살펴볼 수 있습니다. Linux에서는 GGUF 텍스트 CLI, 로컬 HTTP 서버, 음성 전사와 이미지·영상 분석을 지원합니다. 멀티모달 기능은 [Ubuntu·Linux 이식 개발 계획](docs/linux-porting-plan.md)을 참고하세요.
 
 ## Linux에서 GGUF 실행
 
@@ -63,6 +63,21 @@ ctest --test-dir build-server --output-on-failure
 ```
 
 `/health`, `/v1/models`, `/v1/chat/completions`와 텍스트 스트리밍을 사용합니다. Linux에서는 해시를 확인한 파일을 `/proc/self/fd`로 매핑합니다. 파일 잠금은 협조적이므로 사용 중인 모델을 덮어쓰지 마세요. 서버를 중지한 후 파일을 교체하세요.
+
+## Ubuntu 멀티모달 입력
+
+Ubuntu 26.04에서 FFmpeg 8 개발 패키지와 테스트용 H.264 인코더를 준비합니다. 기본 텍스트 빌드는 FFmpeg에 의존하지 않습니다.
+
+```bash
+sudo apt install pkg-config ffmpeg libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev
+./scripts/setup-server.sh
+cmake -S . -B build-media -G Ninja -DCMAKE_BUILD_TYPE=Release -DDR_SERVER=ON -DDR_MEDIA=ON
+cmake --build build-media -j4
+ctest --test-dir build-media --output-on-failure
+./build-media/DumbRunner serve --config configs/multimodal.json
+```
+
+CUDA는 구성 시 `-DDR_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120`처럼 장치에 맞춰 추가합니다. `scripts/setup-sample-models.ps1`에 등록된 Whisper Tiny Q8_0, Qwen3.5 0.8B Q4_K_M, 같은 리비전의 mmproj F16을 `models/`에 준비하세요. Linux 서버의 음성·비전 인코더는 단일 GGUF를 사용합니다. 모델 파일은 해시를 확인한 뒤 열린 파일 디스크립터로 로드합니다. WAV 음성 전사는 `/v1/audio/transcriptions`, PNG·JPEG·H.264 MP4 분석은 `/dr/v1/analyses`에서 처리합니다. 생성 모델은 Linux에서 지원하지 않습니다.
 
 ## 백그라운드 모델 연결
 

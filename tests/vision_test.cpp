@@ -183,14 +183,18 @@ void visual_logits(const std::filesystem::path& text, const std::filesystem::pat
 }
 } // namespace
 
+#ifdef _WIN32
 int wmain(int argc, wchar_t** argv) {
+#else
+int main(int argc, char** argv) {
+#endif
     try {
         preprocessing();
-        if (argc > 1 && std::wstring_view(argv[1]) == L"--logits") {
+        if (argc > 1 && std::filesystem::path(argv[1]) == "--logits") {
             require(argc == 4, "usage: vision_test --logits TEXT_GGUF VISION_GGUF");
             visual_logits(argv[2], argv[3]);
         } else if (argc > 1) {
-            const bool cuda = argc == 4 && std::wstring_view(argv[3]) == L"--cuda";
+            const bool cuda = argc == 4 && std::filesystem::path(argv[3]) == "--cuda";
             require(argc == 3 || cuda, "usage: vision_test [MODEL OUTPUT_DIRECTORY [--cuda]]");
             real_model(argv[1], argv[2], cuda);
         }

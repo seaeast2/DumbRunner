@@ -195,6 +195,7 @@ Plan plan(const Model& m,Settings s) {
     throw std::runtime_error("CUDA requested in CPU build");
 #endif
 }
+size_t available_host_memory() { return host_memory().available; }
 std::string Plan::describe(const Model& m) const {
     std::ostringstream o;
     o<<std::fixed<<std::setprecision(2)<<"CPU layers="<<split<<" weights="<<double(cpu_weights)/MiB

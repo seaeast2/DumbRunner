@@ -5,7 +5,7 @@
 #include "model/whisper/whisper.h"
 #include "model/qwen35_vision/vision.h"
 #include "tensor/ops.h"
-#include <windows.h>
+#include "runtime/session.h"
 #include <algorithm>
 #include <cmath>
 #include <cctype>
@@ -166,8 +166,7 @@ Json Engine::analyze(const Input& in,Progress& progress) {
     // A local shared owner keeps the encoder live while the language session
     // loads, even when max_resident_models is one.
     auto prepare=[&]<class T>(const Entry& e,uint64_t required) {
-        MEMORYSTATUSEX host{sizeof(host)};
-        while(!GlobalMemoryStatusEx(&host) || host.ullAvailPhys<required) {
+        while(available_host_memory()<required) {
             if(!evict()) throw Error(503,"insufficient_ram","insufficient host memory, required bytes "+std::to_string(required));
         }
         using D=tensor::Device;
@@ -175,8 +174,16 @@ Json Engine::analyze(const Input& in,Progress& progress) {
         tensor::configure(d,config.threads,size_t(config.reserve_mib)<<20);
         auto model=std::static_pointer_cast<T>(find(e));
         if(!model) {
+#ifndef _WIN32
+            if(e.path.extension()!=".gguf" || !e.shard_hashes.empty())
+                throw Error(400,"unsupported_format","Linux media encoders require a single GGUF");
+#endif
             const auto verified=verify_file(e,check);
+#ifdef _WIN32
             model=std::make_shared<T>(e.path);
+#else
+            model=std::make_shared<T>(std::filesystem::path("/proc/self/fd")/std::to_string(*verified.at(e.path)));
+#endif
             remember(e,model,0);
         }
         return model;

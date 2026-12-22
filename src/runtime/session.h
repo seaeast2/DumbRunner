@@ -4,6 +4,7 @@
 #include <functional>
 
 namespace dr {
+size_t available_host_memory();
 struct Settings {
     int ctx=2048, threads=4, gpu_layers=0, chunk=32, tile=4;
     bool half=true, i8=false, strict=false;
