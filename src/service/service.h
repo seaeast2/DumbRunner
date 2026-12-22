@@ -56,6 +56,7 @@ using Check=std::function<void()>;
 using TextSink=std::function<void(const std::string&)>;
 struct ChatOptions {
     TextSink emit;
+    int thinking_tokens=0;
     std::string scope;
     std::vector<std::string> names;
     std::function<bool(std::string_view)> accept;
@@ -105,7 +106,7 @@ struct Entry {
     std::filesystem::path path;
     std::string id,hash,backend,revision;
     std::map<std::string,std::string> shard_hashes;
-    int context=0,max_pixels=0;
+    int context=0,max_pixels=0,thinking_tokens=0;
     bool ready() const;
 };
 struct Generator;

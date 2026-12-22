@@ -200,7 +200,11 @@ void test_tokenizer(const fs::path& prefix) {
             auto rendered = tok.decode(chat, true);
             check(rendered.find("<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n") != std::string::npos,
                   "ChatML framing");
-            if (pre == "qwen35") check(rendered.ends_with("<think>\n\n</think>\n\n"), "thinking off");
+            const auto thinking = tok.decode(tok.chat("Hi", "", true), true);
+            if (pre == "qwen35") {
+                check(rendered.ends_with("<think>\n\n</think>\n\n"), "thinking off");
+                check(thinking.ends_with("assistant\n<think>\n"), "thinking on");
+            } else check(thinking == rendered, "unaffected chat template");
         }
     }
 }

@@ -85,6 +85,14 @@ void verify_registry() {
                                {"shard_sha256", {{sibling, def}}}}}};
     auto config = files.write("config.json", registry.dump());
     Entry model = Config(config).get("text");
+    require(model.thinking_tokens==256,"default thinking budget");
+    for(int limit : {0,64,4096,4097,-1}) {
+        auto custom=registry;
+        custom["text"]["thinking_tokens"]=limit;
+        auto path=files.write("thinking.json", custom.dump());
+        if(limit<0 || limit>4096) rejects("invalid_request", [&]{Config invalid(path);});
+        else require(Config(path).get("text").thinking_tokens==limit,"custom thinking budget");
+    }
     {
         const auto verified = verify_file(model);
         require(verified.size() == 2, "GGUF shard count");

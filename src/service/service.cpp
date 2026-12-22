@@ -241,7 +241,7 @@ Config::Config(const std::filesystem::path& path) {
     timeout=number(j,"analysis_timeout_seconds",1800,1,86400);
     std::set<std::string> names;
     auto add=[&](const std::string& role,const Json& item) {
-        only_keys(item,{"id","path","sha256","shard_sha256","backend","revision","context","max_pixels"});
+        only_keys(item,{"id","path","sha256","shard_sha256","backend","revision","context","max_pixels","thinking_tokens"});
         auto& e=models[role];
         e.id=string_field(item,"id");
         e.backend=string_field(item,"backend","auto");
@@ -261,6 +261,9 @@ Config::Config(const std::filesystem::path& path) {
         if(e.backend!="auto" && e.backend!="cpu" && e.backend!="cuda" && e.backend!="scalar")
             invalid("invalid backend");
         e.path=(std::filesystem::absolute(path).parent_path()/std::filesystem::path(std::u8string(p.begin(),p.end()))).lexically_normal();
+        if(role=="text" || role.starts_with("language/"))
+            e.thinking_tokens=number(item,"thinking_tokens",256,0,4096);
+        else if(item.contains("thinking_tokens")) invalid("thinking_tokens requires text model");
         e.context=number(item,"context",8192,128,262144);
         e.max_pixels=number(item,"max_pixels",65536,1024,1048576);
     };
@@ -294,7 +297,8 @@ size_t Language::length(const std::string& prompt,const std::string& system) con
 Json Language::complete(const std::string& prompt,const std::string& system,float temperature,int limit,
                         uint32_t seed,const Check& check,VisualInput image,const std::string& assistant_prefix,
                         const ChatOptions& chat) {
-    auto ids=tokenizer.chat(prompt,system);
+    const bool thinking=chat.thinking_tokens>0 && model.arch=="qwen35" && !image.rows && assistant_prefix.empty();
+    auto ids=tokenizer.chat(prompt,system,thinking);
     if(image.rows) {
         if(model.arch!="qwen35" || model.rotary!=64 || !system.empty())
             throw Error(422,"model_mismatch","expected Qwen3.5 with interleaved 11/11/10 M-RoPE");
@@ -393,8 +397,35 @@ Json Language::complete(const std::string& prompt,const std::string& system,floa
         }
     };
     options.visual=image;
+    // Keep the private prefill in this session. Never stream, cache as a reusable
+    // prefix, return token IDs, or apply the answer grammar to the reasoning.
+    auto input=std::span<const int>(ids).subspan(session.position());
+    std::vector<int> boundary;
+    size_t thought_count=0;
+    if(thinking) {
+        auto close=tokenizer.encode("</think>",false,true);
+        auto suffix=tokenizer.encode("\n\n",false);
+        if(close.size()!=1 || !tokenizer.piece(close.front()).empty())
+            throw Error(422,"template_mismatch","missing thinking control token");
+        const int spare=settings.ctx-int(ids.size())-limit-int(suffix.size())-1;
+        if(spare<1) throw Error(400,"context_length_exceeded","reserve room for thinking");
+        Generation reasoning;
+        reasoning.context=settings.ctx;
+        reasoning.max_new=std::min(chat.thinking_tokens,spare);
+        reasoning.check=check;
+        reasoning.seed=seed;
+        reasoning.temperature=temperature;
+        reasoning.stop=[&](int id){return id==close.front() || tokenizer.is_eog(id);};
+        auto thought=generate_tokens(session,input,reasoning);
+        thought_count=thought.ids.size();
+        // generate_tokens leaves the last sampled token out of the KV state.
+        if(thought.reason=="limit") boundary.push_back(thought.ids.back());
+        boundary.push_back(close.front());
+        boundary.insert(boundary.end(),suffix.begin(),suffix.end());
+        input=boundary;
+    }
     const double prefix_ms=elapsed(prefill_start);
-    auto out=generate_tokens(session,std::span<const int>(ids).subspan(session.position()),options);
+    auto out=generate_tokens(session,input,options);
     out.ttft_ms+=prefix_ms;
     const auto& after=session.stats();
     auto content=assistant_prefix+tokenizer.decode(out.ids);
@@ -408,7 +439,7 @@ Json Language::complete(const std::string& prompt,const std::string& system,floa
     if(out.reason=="eos" || (out.reason=="limit" && chat.names.empty())) prefix=std::move(tentative);
     return {{"text",content},{"finish_reason",out.reason=="eos"?"stop":"length"},
             {"ids",out.ids},{"prompt_tokens",ids.size()},
-            {"metrics",{{"ttft_ms",out.ttft_ms},{"decode_ms",out.decode_ms},
+            {"metrics",{{"thinking_tokens",thought_count},{"ttft_ms",out.ttft_ms},{"decode_ms",out.decode_ms},
                         {"reused_tokens",reused},{"prefix_bytes",prefix.state.data.size()+prefix.tokens.size()*sizeof(int)},
                         {"gpu_available_at_model_load_bytes",session.placement().available},
                         {"decode_tps",out.decode_ms>0 ? 1000.*(out.ids.size()-1)/out.decode_ms:0.},
@@ -439,7 +470,7 @@ Json Engine::models() const {
                         {"ready",e.ready()},{"resident",snapshot.contains(&e)},
                         {"resident_gpu_bytes",snapshot.contains(&e)?snapshot.at(&e):0},{"backend",e.backend},
                         {"sha256",e.hash},{"revision",e.revision},{"context",e.context},
-                        {"sha256_verified",snapshot.contains(&e)}});
+                        {"thinking_tokens",e.thinking_tokens},{"sha256_verified",snapshot.contains(&e)}});
     }
 #ifdef DR_GENERATION
     for(const auto& [id,g]:config.generators) data.push_back(g->describe());
@@ -538,7 +569,7 @@ Language& Engine::load(const std::string& role,const Check& check) {
     return *model;
 }
 Json Engine::chat(const Json& f,const Check& check,const TextSink& emit) {
-    only_keys(f,{"model","messages","temperature","max_tokens","max_completion_tokens","stream","seed","response_format","tools","dr_session"});
+    only_keys(f,{"model","messages","temperature","max_tokens","max_completion_tokens","stream","seed","response_format","tools","dr_session","dr_thinking_tokens"});
     if(f.contains("stream") && f["stream"]!=false) invalid("streaming unavailable");
     auto alias=string_field(f,"model");
     std::string role;
@@ -572,6 +603,7 @@ Json Engine::chat(const Json& f,const Check& check,const TextSink& emit) {
     ChatOptions options;
     if(emit && (role=="radio" || f.contains("response_format") || f.contains("tools"))) invalid("plain text streaming only");
     options.emit=emit;
+    options.thinking_tokens=number(f,"dr_thinking_tokens",0,0,config.get(role).thinking_tokens);
     if(f.contains("dr_session")) {
         options.scope=string_field(f,"dr_session");
         if(role=="radio" || config.get(role).backend!="cpu" || options.scope.empty() || options.scope.size()>192 ||
