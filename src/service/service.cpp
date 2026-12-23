@@ -1,5 +1,6 @@
 #include "service.h"
 #include "direction.h"
+#include "decision.h"
 #ifdef DR_GENERATION
 #include "synthesis.h"
 #include "media/encode.h"
@@ -23,6 +24,7 @@
 #include <set>
 #include <cmath>
 #include <random>
+#include <optional>
 #include <ctime>
 #ifdef DR_MEDIA
 #include "media/media.h"
@@ -470,7 +472,7 @@ Json Engine::models() const {
                         {"ready",e.ready()},{"resident",snapshot.contains(&e)},
                         {"resident_gpu_bytes",snapshot.contains(&e)?snapshot.at(&e):0},{"backend",e.backend},
                         {"sha256",e.hash},{"revision",e.revision},{"context",e.context},
-                        {"thinking_tokens",e.thinking_tokens},{"sha256_verified",snapshot.contains(&e)}});
+                        {"decision_v1",role=="text" || role.starts_with("language/")},{"thinking_tokens",e.thinking_tokens},{"sha256_verified",snapshot.contains(&e)}});
     }
 #ifdef DR_GENERATION
     for(const auto& [id,g]:config.generators) data.push_back(g->describe());
@@ -601,6 +603,7 @@ Json Engine::chat(const Json& f,const Check& check,const TextSink& emit) {
     if(!(temp>=0 && temp<=2)) invalid("invalid temperature");
     bool structured=role=="radio";
     ChatOptions options;
+    std::optional<DecisionPrefix> decision;
     if(emit && (role=="radio" || f.contains("response_format") || f.contains("tools"))) invalid("plain text streaming only");
     options.emit=emit;
     options.thinking_tokens=number(f,"dr_thinking_tokens",0,0,config.get(role).thinking_tokens);
@@ -621,6 +624,11 @@ Json Engine::chat(const Json& f,const Check& check,const TextSink& emit) {
                     name.get_ref<const std::string&>().size()>256) invalid("invalid tool name");
                 options.names.push_back(name.get<std::string>());
             }
+        } else if(role!="radio" && (format==Json{{"type","knowledge_v1"}} ||
+                  format==Json{{"type","replan_v1"}})) {
+            decision.emplace(format.at("type")=="replan_v1");
+            options.accept=[&](std::string_view piece){return decision->accept(piece);};
+            options.complete=[&](){return decision->complete;};
         } else if(format!=Json{{"type","json_object"}}) invalid("unsupported response_format");
         structured=true;
     }

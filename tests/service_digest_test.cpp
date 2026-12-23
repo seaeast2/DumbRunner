@@ -1,5 +1,6 @@
 #include "service/service.h"
 #include "service/direction.h"
+#include "service/decision.h"
 #include <fstream>
 #include <iostream>
 #ifdef _WIN32
@@ -147,6 +148,17 @@ int main() {
     try {
         verify_registry();
         directions();
+        DecisionPrefix plan(false);
+        require(!plan.accept(R"({"knowledge":false,"query":"x"})"),"extra fields");
+        const std::string sample=R"({"knowledge":true,"answer":"\"서울\"","query":"한국 수도","stable":true,"proposal":false})";
+        for(char ch:sample) require(plan.accept(std::string_view(&ch,1)),"split UTF8");
+        require(plan.complete && !plan.accept("x"),"one object only");
+        DecisionPrefix search(true);
+        require(!search.accept(R"({"query":""})") && !search.accept(R"({"query":"a","stop":true})"),"query shape");
+        require(!search.accept("{\"query\":\""+std::string(193,'x')),"query bound");
+        require(search.accept(R"({"stop":true})") && search.complete,"stop");
+        DecisionPrefix query(true);
+        require(query.accept(R"({"query":"공개 정보"})") && query.complete,"query");
         std::cout << "service model verification passed\n";
         return 0;
     } catch (const std::exception& e) {
