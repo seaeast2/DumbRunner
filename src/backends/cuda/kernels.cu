@@ -160,29 +160,92 @@ __global__ void matvec_i8(const Byte* matrix, const float* scales, const int* pa
     if (!threadIdx.x) y[blockIdx.x] = sum;
 }
 
-template<int T>
-__global__ void matvec(const Byte* matrix, const float* __restrict__ x, float* y, int n) {
+template<int T, int Batch>
+__global__ void matvec(const Byte* matrix, const float* __restrict__ x, float* y, int n,
+                       int count, int stride) {
     const int row = blockIdx.x;
     const Byte* w = matrix + size_t(row) * (n / group<T>) * bytes<T>;
-    float value = 0;
+    float sums[Batch] = {};
+    // Decode each quantized weight once for all tokens in this tile.
+    auto accumulate = [&](int i, float value) {
+        #pragma unroll
+        for (int j = 0; j < Batch; ++j)
+            sums[j] = fmaf(value, x[min(j, count - 1) * stride + i], sums[j]);
+    };
     if constexpr (group<T> == 256) {
-        // One warp unpacks a whole K block in eight coalesced groups. Reusing
-        // the scale and high-bit loads is particularly useful on Pascal.
         int lane = threadIdx.x & 31;
         for (int b = threadIdx.x / 32; b < n / 256; b += warps) {
             const Byte* data = w + b * bytes<T>;
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const int i = j * 32 + lane;
-                value = fmaf(decode<T>(data, i), x[256 * b + i], value);
+                accumulate(256 * b + i, decode<T>(data, i));
             }
         }
     } else {
         for (int i = threadIdx.x; i < n; i += blockDim.x)
-            value = fmaf(decode<T>(w + i / group<T> * bytes<T>, i % group<T>), x[i], value);
+            accumulate(i, decode<T>(w + i / group<T> * bytes<T>, i % group<T>));
     }
-    value = reduce(value);
-    if (!threadIdx.x) y[row] = value;
+    if constexpr (Batch == 1) {
+        const float sum = reduce(sums[0]);
+        if (!threadIdx.x) y[row] = sum;
+    } else {
+        // Reduce every token with the same tree as GEMV, sharing a barrier.
+        __shared__ float partial[Batch][warps];
+        const int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
+        #pragma unroll
+        for (int j = 0; j < Batch; ++j) {
+            float sum = warp_sum(sums[j]);
+            if (!lane) partial[j][warp] = sum;
+        }
+        __syncthreads();
+        for (int j = warp; j < count; j += warps) {
+            float sum = warp_sum(lane < warps ? partial[j][lane] : 0.f);
+            if (!lane) y[j * stride + row] = sum;
+        }
+    }
+}
+
+// Large K-quant projections reuse activations across adjacent output rows.
+template<int T, int Rows>
+__global__ void project_tile(const Byte* matrix, const float* __restrict__ x,
+                             float* y, int n, int stride) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
+    const int row = blockIdx.x * Rows;
+    const size_t pitch = size_t(n / 256) * bytes<T>;
+    float sums[Rows][prefill_tile] = {};
+    for (int b = warp; b < n / 256; b += warps) {
+        #pragma unroll
+        for (int block_index = 0; block_index < 8; ++block_index) {
+            const int i = 32 * block_index + lane;
+            float activation[prefill_tile];
+            #pragma unroll
+            for (int j = 0; j < prefill_tile; ++j)
+                activation[j] = x[j * stride + 256 * b + i];
+            #pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+                float w = decode<T>(matrix + (row + r) * pitch + b * bytes<T>, i);
+                #pragma unroll
+                for (int j = 0; j < prefill_tile; ++j)
+                    sums[r][j] = fmaf(w, activation[j], sums[r][j]);
+            }
+        }
+    }
+    __shared__ float partial[Rows][prefill_tile][warps];
+    #pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        #pragma unroll
+        for (int j = 0; j < prefill_tile; ++j) {
+            float sum = warp_sum(sums[r][j]);
+            if (!lane) partial[r][j][warp] = sum;
+        }
+    }
+    __syncthreads();
+    for (int r = 0; r < Rows; ++r)
+        for (int j = warp; j < prefill_tile; j += warps) {
+            float sum = warp_sum(lane < warps ? partial[r][j][lane] : 0.f);
+            if (!lane) y[j * stride + row + r] = sum;
+        }
 }
 
 template<int T>
@@ -193,7 +256,7 @@ __global__ void unpack(const Byte* w, float* y, int n) {
 
 template<int T>
 void launch(const Byte* w, const float* x, float* y, int row_or_count, int n,
-            float* workspace) {
+            float* workspace, int count, int stride) {
     if (n <= 0 || n % group<T> || (x ? row_or_count <= 0 : row_or_count < 0))
         throw std::invalid_argument("Invalid CUDA matrix shape");
     if (workspace) {
@@ -206,7 +269,18 @@ void launch(const Byte* w, const float* x, float* y, int row_or_count, int n,
             throw std::invalid_argument("ActI8x32 requires a quantized matrix");
         }
     } else if (x) {
-        matvec<T><<<row_or_count, 32 * warps>>>(w, x, y, n);
+        if constexpr (T == 12 || T == 13 || T == 14) {
+            constexpr int rows = 4;
+            if (count == prefill_tile && row_or_count % rows == 0) {
+                project_tile<T, rows><<<row_or_count / rows, 32 * warps>>>(w, x, y, n, stride);
+                checked();
+                return;
+            }
+        }
+        if (count == 1)
+            matvec<T, 1><<<row_or_count, 32 * warps>>>(w, x, y, n, 1, 0);
+        else
+            matvec<T, prefill_tile><<<row_or_count, 32 * warps>>>(w, x, y, n, count, stride);
     } else {
         const size_t offset = size_t(row_or_count) * (n / group<T>) * bytes<T>;
         unpack<T><<<(n + block - 1) / block, block>>>(w + offset, y, n);
@@ -215,8 +289,8 @@ void launch(const Byte* w, const float* x, float* y, int row_or_count, int n,
 }
 
 void dispatch(int type, const void* w, const float* x, float* y, int rows, int n,
-              float* workspace = nullptr) {
-    using Op = void (*)(const Byte*, const float*, float*, int, int, float*);
+              float* workspace = nullptr, int count = 1, int stride = 0) {
+    using Op = void (*)(const Byte*, const float*, float*, int, int, float*, int, int);
     Op op;
     switch (type) {
         case 0: op = launch<0>; break;
@@ -234,7 +308,7 @@ void dispatch(int type, const void* w, const float* x, float* y, int rows, int n
         case 30: op = launch<30>; break;
         default: throw std::invalid_argument("Unsupported CUDA GGML type " + std::to_string(type));
     }
-    op(static_cast<const Byte*>(w), x, y, rows, n, workspace);
+    op(static_cast<const Byte*>(w), x, y, rows, n, workspace, count, stride);
 }
 
 __device__ __forceinline__ float sigmoid(float x) { return 1.f / (1.f + expf(-x)); }
@@ -459,6 +533,14 @@ __global__ void delta_rule(const float* qkv, const float* alpha, const float* be
 void gemv(int type, const void* weight, const float* x, float* y, int rows, int n) {
     if (!x) throw std::invalid_argument("Missing CUDA input vector");
     dispatch(type, weight, x, y, rows, n);
+}
+
+void gemv_batch(int type, const void* weight, const float* x, float* y,
+                int rows, int n, int count, int stride) {
+    if (!x || !y || count < 1 || count > prefill_tile || stride < n || stride < rows ||
+        stride > 0x7fffffff / count)
+        throw std::invalid_argument("Invalid CUDA prefill tile");
+    dispatch(type, weight, x, y, rows, n, nullptr, count, stride);
 }
 
 void gemv_i8(int type, const void* weight, const float* x, float* y, int rows, int n,

@@ -327,13 +327,14 @@ Json Language::complete(const std::string& prompt,const std::string& system,floa
     if(limit<1 || ids.size()+limit>size_t(settings.ctx))
         throw Error(400,"context_length_exceeded","split input or reduce reserved output tokens");
     const auto prefill_start=Clock::now();
+    auto before=session.stats();
     session.reset();
     // A single entry is the LRU. It cannot survive replacing this Language,
     // switching sessions, disabling the feature, or failed generation.
     auto tentative=std::exchange(prefix,Prefix{});
     size_t reused=0;
     constexpr size_t max_prefix_bytes=128ULL<<20;
-    if(!chat.scope.empty() && !image.rows && ids.size()>1 && session.placement().gpu_weights==0) {
+    if(!chat.scope.empty() && !image.rows && ids.size()>1) {
         if(tentative.scope==chat.scope && tentative.tokens.size()<ids.size() &&
            std::equal(tentative.tokens.begin(),tentative.tokens.end(),ids.begin()) &&
            session.restore(tentative.state)) reused=tentative.tokens.size();
@@ -351,7 +352,6 @@ Json Language::complete(const std::string& prompt,const std::string& system,floa
             }
         }
     } else tentative={};
-    auto before=session.stats();
     Generation options;
     options.context=settings.ctx;
     options.max_new=limit;
@@ -487,7 +487,7 @@ Json Engine::capabilities() const {
         entries.push_back({{"id",e.id},{"max_context",e.context},{"stream_text",text},
             {"stream_format","dr_ndjson_v1"},{"structured_output",text?"agent_action_v1":"json_object"},
             {"multi_message",text},{"native_tools",text},{"tool_format","agent_tool_v1"},
-            {"prefix_cache",text && e.backend=="cpu"},{"cache_scope","session_v1"}});
+            {"prefix_cache",text},{"cache_scope","session_v1"}});
     }
     return {{"version",1},{"models",entries}};
 }
@@ -609,7 +609,7 @@ Json Engine::chat(const Json& f,const Check& check,const TextSink& emit) {
     options.thinking_tokens=number(f,"dr_thinking_tokens",0,0,config.get(role).thinking_tokens);
     if(f.contains("dr_session")) {
         options.scope=string_field(f,"dr_session");
-        if(role=="radio" || config.get(role).backend!="cpu" || options.scope.empty() || options.scope.size()>192 ||
+        if(role=="radio" || options.scope.empty() || options.scope.size()>192 ||
            options.scope.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_")!=std::string::npos)
             invalid("invalid prefix cache scope");
     }

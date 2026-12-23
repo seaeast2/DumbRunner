@@ -89,7 +89,7 @@ struct Pinned {
 #endif
 struct Scratch {
     float *h{}, *u{}, *q{}, *k{}, *v{}, *a{}, *b{}, *out{}, *scores{}, *logits{};
-    size_t init(const Model& m,int ctx,float* p=nullptr) {
+    size_t init(const Model& m,int ctx,float* p=nullptr,bool projections_only=false) {
         size_t offset=0;
         auto next=[&](size_t n){ auto x=p ? p+offset : nullptr; offset+=n; return x; };
         h=next(m.width);
@@ -100,6 +100,7 @@ struct Scratch {
         a=next(m.sv);
         b=next(m.sv);
         out=next(std::max(m.sv*m.sd,m.heads*m.dim));
+        if(projections_only) return offset;
         scores=next(size_t(m.heads)*ctx);
         logits=next(m.vocab);
         return offset;
@@ -172,6 +173,8 @@ Plan plan(const Model& m,Settings s) {
     check(cudaMemGetInfo(&p.available,&total));
     // Two staging buffers plus alignment gaps for all weight allocations.
     p.workspace=4*Scratch{}.init(m,s.ctx)+8ull*m.width*s.chunk+4*MiB;
+    // Only the fully resident F32 activation path uses tiled prefill.
+    // Do not evict a layer just to enable it.
     auto fits=[&](uint64_t n){ return n<=s.gpu_budget && n<=p.available && p.available-n>=s.reserve; };
     p.gpu_weights=m.output->bytes+4ull*m.width;
     p.cpu_weights-=4ull*m.width+(m.output==m.embed ? 0 : m.output->bytes);
@@ -188,6 +191,13 @@ Plan plan(const Model& m,Settings s) {
         --p.split;
     }
     if(p.split==count) { s.gpu_layers=0; return plan(m,s); }
+    if(!p.split && !s.i8 && s.chunk>1) {
+        size_t extra=4*Scratch{}.init(m,s.ctx,nullptr,true)*gpu::prefill_tile;
+        if(fits(p.gpu_weights+p.gpu_cache+p.workspace+extra)) {
+            p.workspace+=extra;
+            p.tiled_prefill=true;
+        }
+    }
     p.fits=fits(p.gpu_weights+p.gpu_cache+p.workspace);
     return p;
 #else
@@ -238,6 +248,8 @@ struct Session::Impl {
     std::unordered_map<Weight,float*> device;
     float *freq{}, *staging[2]{}, *gpu_quant{};
     int* selected{};
+    Scratch tile[gpu::prefill_tile];
+    int stride=0;
     Pinned pinned[2];
     Event started[2],done[2];
 #endif
@@ -263,6 +275,14 @@ struct Session::Impl {
         if(gpu_enabled()){
             arena.init(p.gpu_weights+p.gpu_cache+p.workspace);
             dev.init(m,s.ctx,arena.allocate(work*4));
+            if(p.tiled_prefill) {
+                stride=int(Scratch{}.init(m,s.ctx,nullptr,true));
+                auto buf=arena.allocate(4ull*stride*gpu::prefill_tile);
+                for(int j=0;j<gpu::prefill_tile;++j) {
+                    tile[j].init(m,s.ctx,buf+j*stride,true);
+                    tile[j].scores=dev.scores; // attention runs in token order
+                }
+            }
             selected=reinterpret_cast<int*>(arena.allocate(sizeof(int)));
             freq=arena.allocate(m.frequencies.size()*4,m.frequencies.data());
             if(s.i8) gpu_quant=arena.allocate(quant.size()*36);
@@ -369,18 +389,6 @@ struct Session::Impl {
         else workers.rows(rows,run);
     }
     void attention(const Layer& l,Cache& c,Scratch& t,int position,bool gpu) {
-        auto proj=[&](Weight w,Weight bias,float* dest){
-            mul(w,t.u,dest,gpu);
-            if(!bias) return;
-            auto b=vec(bias,gpu);
-#ifdef DR_CUDA
-            if(gpu) {gpu::add(dest,b,int(w->rows()));return;}
-#endif
-            for(size_t j=0;j<w->rows();j++) dest[j]+=b[j];
-        };
-        proj(l.q,l.qbias,t.q);
-        proj(l.k,l.kbias,t.k);
-        proj(l.v,l.vbias,t.v);
         int hd=m.dim, kv=m.kv_heads*hd;
         auto qn=vec(l.qnorm,gpu),kn=vec(l.knorm,gpu);
         const float scale=m.attention_scale(position);
@@ -447,10 +455,6 @@ struct Session::Impl {
         });
     }
     void recurrent(const Layer& l,Cache& c,Scratch& t,bool gpu) {
-        mul(l.qkv,t.u,t.q,gpu);
-        mul(l.z,t.u,t.k,gpu);
-        mul(l.alpha,t.u,t.a,gpu);
-        mul(l.beta,t.u,t.b,gpu);
         auto conv=vec(l.conv,gpu), dt=vec(l.dt,gpu), a=vec(l.a,gpu), norm=vec(l.ssm_norm,gpu);
 #ifdef DR_CUDA
         if(gpu) {
@@ -493,36 +497,69 @@ struct Session::Impl {
         });
     }
 
-    void layers(Scratch& t,int first,int end,int position,bool gpu) {
-        auto normalize=[&](Weight w){
+    // Tokens share weight reads, but the causal KV writes and recurrent
+    // state transitions for a given layer must still run in position order.
+    void layers(std::span<Scratch> batch,int first,int end,int position,bool gpu) {
+        auto& t=batch.front();
+        auto project=[&](Weight w,const float* x,float* y) {
 #ifdef DR_CUDA
-            if(gpu) { gpu::rmsnorm(t.h,vec(w,true),t.u,m.width,m.eps); return; }
+            if(batch.size()>1) {
+                gpu::gemv_batch(int(w->type),device.at(w),x,y,int(w->rows()),int(w->cols()),
+                                int(batch.size()),stride);
+                stats.gpu_calls++;
+                return;
+            }
 #endif
-            rms(t.h,vec(w,false),t.u,m.width,m.eps);
+            mul(w,x,y,gpu);
         };
-        auto residual=[&](){
+        auto normalize=[&](Weight w){
+            for(auto& r:batch) {
 #ifdef DR_CUDA
-            if(gpu) {gpu::add(t.h,t.u,m.width);return;}
+                if(gpu) {gpu::rmsnorm(r.h,vec(w,true),r.u,m.width,m.eps);continue;}
 #endif
-            for(int j=0;j<m.width;j++) t.h[j]+=t.u[j];
+                rms(r.h,vec(w,false),r.u,m.width,m.eps);
+            }
+        };
+        auto add=[&](float* dest,const float* src,int n){
+#ifdef DR_CUDA
+            if(gpu) {gpu::add(dest,src,n);return;}
+#endif
+            for(int j=0;j<n;j++) dest[j]+=src[j];
         };
         for(int i=first;i<end;i++){
             const auto& l=m.layers[i];
             normalize(l.norm);
-            if(l.recurrent()) recurrent(l,caches[i],t,gpu);
-            else attention(l,caches[i],t,position,gpu);
-            mul(l.out,t.out,t.u,gpu);
-            residual();
+            if(l.recurrent()) {
+                project(l.qkv,t.u,t.q);
+                project(l.z,t.u,t.k);
+                project(l.alpha,t.u,t.a);
+                project(l.beta,t.u,t.b);
+                for(auto& r:batch) recurrent(l,caches[i],r,gpu);
+            } else {
+                project(l.q,t.u,t.q);
+                project(l.k,t.u,t.k);
+                project(l.v,t.u,t.v);
+                int index=position;
+                for(auto& r:batch) {
+                    if(l.qbias) add(r.q,vec(l.qbias,gpu),int(l.q->rows()));
+                    if(l.kbias) add(r.k,vec(l.kbias,gpu),int(l.k->rows()));
+                    if(l.vbias) add(r.v,vec(l.vbias,gpu),int(l.v->rows()));
+                    attention(l,caches[i],r,index++,gpu);
+                }
+            }
+            project(l.out,t.out,t.u);
+            for(auto& r:batch) add(r.h,r.u,m.width);
             normalize(l.post);
-            mul(l.gate,t.u,t.q,gpu);
-            mul(l.up,t.u,t.k,gpu);
+            project(l.gate,t.u,t.q);
+            project(l.up,t.u,t.k);
+            for(auto& r:batch) {
 #ifdef DR_CUDA
-            if(gpu) gpu::silu_mul(t.q,t.k,m.hidden);
-            else
+                if(gpu) {gpu::silu_mul(r.q,r.k,m.hidden);continue;}
 #endif
-            for(int j=0;j<m.hidden;j++) t.q[j]=silu(t.q[j])*t.k[j];
-            mul(l.down,t.q,t.u,gpu);
-            residual();
+                for(int j=0;j<m.hidden;j++) r.q[j]=silu(r.q[j])*r.k[j];
+            }
+            project(l.down,t.q,t.u);
+            for(auto& r:batch) add(r.h,r.u,m.width);
         }
     }
     int forward(std::span<const int> ids,std::vector<float>* logits,std::span<const float> image={},
@@ -561,7 +598,7 @@ struct Session::Impl {
                 for(int j=0;j<count;++j){
                     if(auto x=feature(base+j)) std::copy_n(x,m.width,host.h);
                     else m.embed->dequantize(ids[base+j],host.h);
-                    layers(host,0,p.split,pos+base+j,false);
+                    layers({&host,1},0,p.split,pos+base+j,false);
 #ifdef DR_CUDA
                     if(gpu) std::copy_n(host.h,m.width,pinned[slot].ptr+size_t(j)*m.width);
 #endif
@@ -577,7 +614,15 @@ struct Session::Impl {
                 stats.h2d+=bytes;
             }
             float* tmp=dev.h;
-            for(int j=0;j<count;++j){
+            if(stride && count>1 && image.empty()) {
+                for(int j=0;j<count;j+=gpu::prefill_tile) {
+                    int size=std::min(gpu::prefill_tile,count-j);
+                    for(int k=0;k<size;++k)
+                        gpu::embedding(int(m.embed->type),device.at(m.embed),ids[base+j+k],tile[k].h,m.width);
+                    layers({tile,size_t(size)},0,int(m.layers.size()),pos+base+j,true);
+                    dev.h=tile[size-1].h;
+                }
+            } else for(int j=0;j<count;++j){
                 if(!p.split) {
                     if(auto x=feature(base+j)) {
                         check(cudaMemcpyAsync(dev.h,x,4ull*m.width,cudaMemcpyHostToDevice));
@@ -585,7 +630,7 @@ struct Session::Impl {
                     } else gpu::embedding(int(m.embed->type),device.at(m.embed),ids[base+j],dev.h,m.width);
                 }
                 else dev.h=staging[slot]+size_t(j)*m.width;
-                layers(dev,p.split,int(m.layers.size()),pos+base+j,true);
+                layers({&dev,1},p.split,int(m.layers.size()),pos+base+j,true);
             }
             if(base+count==n) {
                 gpu::rmsnorm(dev.h,vec(m.norm,true),dev.u,m.width,m.eps);
@@ -641,8 +686,8 @@ Session::Session(const Model& m, Settings s) {
 }
 Session::~Session()=default;
 Session::Snapshot Session::snapshot(size_t limit) const {
-    const auto& r=*self;
-    if(r.gpu_enabled() || !r.pos || r.image_rows) return {};
+    auto& r=*self;
+    if(!r.pos || r.image_rows) return {};
     size_t count=0;
     for(const auto& l:r.m.layers) count+=r.m.cache(l,r.pos,r.s.half);
     if(count>limit || host_memory().available<count+256*MiB) return {};
@@ -654,10 +699,21 @@ Session::Snapshot Session::snapshot(size_t limit) const {
         const auto& layer=r.m.layers[i];
         const auto& c=r.caches[i];
         const size_t bytes=r.m.cache(layer,r.pos,r.s.half);
-        if(layer.recurrent()) std::memcpy(out.data.data()+offset,c.first,bytes);
+        auto save=[&](size_t at,const float* from,size_t n) {
+#ifdef DR_CUDA
+            if(i>=size_t(r.p.split)) {
+                check(cudaMemcpy(out.data.data()+at,from,n,cudaMemcpyDeviceToHost));
+                r.stats.d2h+=n;
+                return;
+            }
+#endif
+            std::memcpy(out.data.data()+at,from,n);
+        };
+        if(layer.recurrent()) save(offset,c.first,bytes);
         else {
-            std::memcpy(out.data.data()+offset,c.first,bytes/2);
-            std::memcpy(out.data.data()+offset+bytes/2,c.second,bytes/2);
+            // K and V are separate full-context planes. Only save the live rows.
+            save(offset,c.first,bytes/2);
+            save(offset+bytes/2,c.second,bytes/2);
         }
         offset+=bytes;
     }
@@ -665,7 +721,7 @@ Session::Snapshot Session::snapshot(size_t limit) const {
 }
 bool Session::restore(const Snapshot& state) {
     auto& r=*self;
-    if(r.gpu_enabled() || state.position<=0 || state.position>=r.s.ctx) return false;
+    if(state.position<=0 || state.position>=r.s.ctx) return false;
     size_t count=0;
     for(const auto& l:r.m.layers) count+=r.m.cache(l,state.position,r.s.half);
     if(count!=state.data.size()) return false;
@@ -674,10 +730,20 @@ bool Session::restore(const Snapshot& state) {
         const auto& layer=r.m.layers[i];
         auto& c=r.caches[i];
         const size_t bytes=r.m.cache(layer,state.position,r.s.half);
-        if(layer.recurrent()) std::memcpy(c.first,state.data.data()+offset,bytes);
+        auto load=[&](float* to,size_t at,size_t n) {
+#ifdef DR_CUDA
+            if(i>=size_t(r.p.split)) {
+                check(cudaMemcpy(to,state.data.data()+at,n,cudaMemcpyHostToDevice));
+                r.stats.h2d+=n;
+                return;
+            }
+#endif
+            std::memcpy(to,state.data.data()+at,n);
+        };
+        if(layer.recurrent()) load(c.first,offset,bytes);
         else {
-            std::memcpy(c.first,state.data.data()+offset,bytes/2);
-            std::memcpy(c.second,state.data.data()+offset+bytes/2,bytes/2);
+            load(c.first,offset,bytes/2);
+            load(c.second,offset+bytes/2,bytes/2);
         }
         offset+=bytes;
     }

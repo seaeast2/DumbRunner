@@ -35,6 +35,14 @@ model="$HOME/ai/models/qwen2.5-coder-7b-instruct-q4_k_m.gguf"
 
 Qwen2.5-Coder 7B Instruct(Q4_K_M, Q6_K, Q8_0)와 Qwen3.5 9B(Q6_K)에서 위 질문에 대한 응답과 EOS 종료를 확인했습니다. Qwen3-Coder 30B A3B(`qwen3moe`)와 Gemma 4 12B(`gemma4`)는 현재 모델 실행기가 지원하지 않습니다. 아래 PowerShell 절차는 Windows용입니다.
 
+## CUDA 입력 처리와 접두어 캐시
+
+모든 층이 GPU에 올라가고 활성화가 F32일 때, 텍스트 입력을 최대 8토큰씩 묶어 가중치를 읽습니다. 추가 작업 메모리가 부족하거나 이미지 입력, 혼합 배치, I8 활성화를 사용할 때는 기존 순차 경로를 사용합니다. CLI에서 `--chunk 1`로 순차 처리를 강제해 비교할 수 있습니다.
+
+HTTP 텍스트 요청에서 `dr_session`을 지정하면 CPU와 CUDA 모두 같은 세션의 일치하는 입력 앞부분을 재사용할 수 있습니다. 모델마다 호스트 메모리에 최대 128 MiB 한 건을 보관합니다. 다른 세션이나 범위 없는 요청으로 바뀌면 기존 항목은 유지되지 않습니다. `dr_metrics.reused_tokens`와 `prefix_bytes`로 적중 여부와 크기를 확인합니다. 클라이언트는 대화마다 고유한 세션 식별자를 사용해야 합니다.
+
+[측정 결과와 재현 방법](docs/cuda-prefill.md)
+
 ## Linux 텍스트 서버
 
 `curl`과 `sha256sum`으로 Windows와 같은 버전의 헤더를 준비합니다. 재빌드할 때는 기존 헤더의 해시만 검사합니다. 테스트는 Python 3과 루프백 포트를 사용합니다.

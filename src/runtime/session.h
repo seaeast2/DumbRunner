@@ -15,7 +15,7 @@ struct Settings {
 struct Plan {
     int split=0;
     uint64_t cpu_weights=0, gpu_weights=0, cpu_cache=0, gpu_cache=0, workspace=0, available=0;
-    bool fits=true;
+    bool fits=true, tiled_prefill=false;
     std::string describe(const Model& model) const;
 };
 struct Stats {
@@ -26,7 +26,7 @@ struct Stats {
 std::string device_info();
 Plan plan(const Model&, Settings);
 struct Session {
-    // Private to the loaded language model. CPU only, preserving both
+    // Private to the loaded language model. Host snapshot preserving both
     // attention K/V and recurrent convolution/GDN states.
     struct Snapshot {
         int position=0;

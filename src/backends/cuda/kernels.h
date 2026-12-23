@@ -6,6 +6,11 @@ namespace dr::gpu {
 
 // type is the numeric GGML tensor type. Matrices use GGUF's native row layout.
 void gemv(int type, const void* weight, const float* x, float* y, int rows, int n);
+// Input/output vectors have the same stride (in floats). Preserve the
+// per-vector accumulation order of gemv for deterministic greedy inference.
+inline constexpr int prefill_tile = 8;
+void gemv_batch(int type, const void* weight, const float* x, float* y,
+                int rows, int n, int count, int stride);
 void linear(const float* x,const float* w,const float* bias,float* y,int rows,int in,int out);
 void generation_linear(const float* x,const float* w,const float* bias,float* y,int rows,int in,int out);
 void gelu_tanh(float* values,int count);

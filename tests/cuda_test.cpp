@@ -62,7 +62,7 @@ void equal(const char* op, const Vec& got, const Vec& want, float tolerance = 4e
 }
 
 void matrix_test() {
-    constexpr int n = 1280, rows = 7;
+    constexpr int n = 1280, rows = 8;
     Vec x = random_vector(n, 0.125f);
     std::fill_n(x.begin(), 32, 0.f); // Exercise a zero-scale activation block.
     Vec iq(x);
@@ -108,6 +108,16 @@ void matrix_test() {
         std::printf("GGML type %d GEMV + embedding: ", type);
         equal("GEMV", y.read(), expected);
         equal("unpack", row.read(), values, 2e-6f);
+        constexpr int pitch=n+32;
+        Device<> inputs(random_vector(pitch*gpu::prefill_tile)), outputs(pitch*gpu::prefill_tile);
+        for(int count : {2, gpu::prefill_tile-1, gpu::prefill_tile}) {
+            gpu::gemv_batch(type,matrix,inputs,outputs,rows,n,count,pitch);
+            const auto result=outputs.read();
+            for(int j=0;j<count;++j) {
+                gpu::gemv(type,matrix,inputs.ptr+j*pitch,y,rows,n);
+                equal("batch GEMV",Vec(result.begin()+j*pitch,result.begin()+j*pitch+rows),y.read(),0.f);
+            }
+        }
         if (group > 1) {
             gpu::gemv_i8(type, matrix, input, y, rows, n, workspace);
             equal("DP4A", y.read(), expected_i8);

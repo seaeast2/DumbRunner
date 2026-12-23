@@ -207,6 +207,9 @@ void verify(const Model& m, Settings s, const Scores& prefill, const Scores& las
     check(id == std::max_element(y.begin(), y.end()) - y.begin(), "greedy argmax");
     compare(y, prefill, tol);
     check(session.position() == 6, "prefill position");
+    check(session.snapshot(1).position==0, "snapshot exceeded byte limit");
+    auto saved=session.snapshot(1<<20);
+    check(saved.position==6, "missing prefix");
     session.forward(ids.last(1), &y);
     compare(y, last, tol);
     rejects([&] { session.forward(ids.first(1)); });
@@ -221,6 +224,13 @@ void verify(const Model& m, Settings s, const Scores& prefill, const Scores& las
         const size_t boundary = s.gpu_layers < 2 ? 7 * width * sizeof(float) : 0;
         check(a.h2d == boundary, "unexpected host to device transfer");
     }
+    const auto reference=y;
+    session.reset();
+    check(session.restore(saved), "failed to restore prefix");
+    session.forward(ids.last(1), &y);
+    compare(y, reference, 0.f);
+    saved.data.pop_back();
+    check(!session.restore(saved), "accepted incomplete snapshot");
     session.reset();
     check(!session.position(), "session reset");
     int invalid[]{1, vocab};
